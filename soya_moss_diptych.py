@@ -16,6 +16,7 @@ import io
 import json
 import logging
 import math
+import os
 import re
 
 import numpy as np
@@ -35,6 +36,7 @@ MIN_STRIP_PX = 224
 MAX_BOOST_STRIP_PX = 320
 MIN_LEFT_STRIP_HEIGHT_RATIO = 0.25
 DEFAULT_SHIFT = 2.0
+DIPTYCH_RGBA_LORA_SCALE = 1.25
 
 DIPTYCH_LATENT_KEY = "_soya_diptych_latent"
 DIPTYCH_SHIFT_KEY = "_soya_diptych_shift"
@@ -60,6 +62,23 @@ def is_diptych_reference(reference) -> bool:
         return False
     pictures = [p for p in (reference.get("pictures") or []) if isinstance(p, dict) and p.get("asset")]
     return bool(pictures)
+
+
+def is_rgba_lora_name(lora_name: str) -> bool:
+    """True when a workflow LoRA filename identifies the MOSS RGBA alpha LoRA."""
+    return "rgba" in os.path.basename(str(lora_name or "")).lower()
+
+
+def diptych_optional_lora_strength(lora_name: str, strength: float, payload: dict) -> float:
+    """Boost RGBA LoRA strength moderately during diptych runs so opaque reference pixels
+    and Qwen3.5 vision tokens cannot suppress the transparent alpha background."""
+    base_strength = float(strength)
+    if base_strength <= 0.0 or not is_rgba_lora_name(lora_name):
+        return base_strength
+    workflow = payload.get("workflow") if isinstance(payload, dict) and isinstance(payload.get("workflow"), dict) else {}
+    if not is_diptych_reference(workflow.get("reference")):
+        return base_strength
+    return round(base_strength * DIPTYCH_RGBA_LORA_SCALE, 4)
 
 
 def _decode_pil_rgb_white(raw_bytes: bytes) -> Image.Image:
@@ -392,7 +411,13 @@ def _is_multi_panel_manga(layout: dict) -> bool:
     return False
 
 
-def build_diptych_prompt(payload: dict, reference: dict, plan: dict) -> str:
+def build_diptych_prompt(
+    payload: dict,
+    reference: dict,
+    plan: dict,
+    *,
+    transparent_bg: bool = False,
+) -> str:
     """Copy ``payload['moss']``, shift bboxes to diptych coords, wrap panels, and anonymize names."""
     layout = copy.deepcopy(payload.get("moss") or {})
     if not isinstance(layout, dict):
@@ -416,24 +441,39 @@ def build_diptych_prompt(payload: dict, reference: dict, plan: dict) -> str:
     dx, dy = plan["dx"], plan["dy"]
 
     pic_desc = "Picture 1" if n_pics == 1 else f"Picture 1 through Picture {n_pics}"
+    manga = _is_multi_panel_manga(layout)
+    raw_items = [item for item in (layout.get("items") or []) if isinstance(item, dict)]
+    has_multi_char = n_pics > 1 or sum(1 for item in raw_items if item.get("label") == "character") > 1
+    isolated_subject = "isolated characters" if has_multi_char else "isolated character"
 
     if side == "left":
         ref_bbox = [-cy, -cx, cy, mx0]
         ref_pos_desc = "a narrow dark-framed vertical character reference strip along the left edge ending at a thick solid dark vertical divider line"
-        main_pos_desc = "the full-bleed main illustration filling the entire right region immediately from the dark divider edge with no white margin, no extra divider, and no reference sheet inside it"
+        if transparent_bg and not manga:
+            main_pos_desc = (
+                f"the main {isolated_subject} on a transparent background filling the right region "
+                f"immediately from the dark divider edge, with no background scenery from {pic_desc}, "
+                f"no extra divider, and no reference sheet inside it"
+            )
+        else:
+            main_pos_desc = "the full-bleed main illustration filling the entire right region immediately from the dark divider edge with no white margin, no extra divider, and no reference sheet inside it"
         main_prefix = "PANEL 2 (right)."
         ref_panel_prefix = "PANEL 1 (left)."
         orient_meta = "side-by-side"
     else:
         ref_bbox = [-cy, -cx, my0, cx]
         ref_pos_desc = "a compact dark-framed horizontal character reference strip along the top edge ending at a thick solid dark horizontal divider line"
-        main_pos_desc = "the full-bleed main illustration filling the entire lower region immediately below the dark divider edge with no white margin, no extra divider, and no reference sheet inside it"
+        if transparent_bg and not manga:
+            main_pos_desc = (
+                f"the main {isolated_subject} on a transparent background filling the lower region "
+                f"immediately below the dark divider edge, with no background scenery from {pic_desc}, "
+                f"no extra divider, and no reference sheet inside it"
+            )
+        else:
+            main_pos_desc = "the full-bleed main illustration filling the entire lower region immediately below the dark divider edge with no white margin, no extra divider, and no reference sheet inside it"
         main_prefix = "PANEL 2 (bottom)."
         ref_panel_prefix = "PANEL 1 (top)."
         orient_meta = "top-and-bottom"
-
-    manga = _is_multi_panel_manga(layout)
-    raw_items = [item for item in (layout.get("items") or []) if isinstance(item, dict)]
 
     shifted_items: list[dict] = []
     if manga:
@@ -455,9 +495,16 @@ def build_diptych_prompt(payload: dict, reference: dict, plan: dict) -> str:
         })
         orig_summary_caption = str((layout.get("summary") or {}).get("caption") or "").strip()
         _, body_summary = _split_leading_triggers(orig_summary_caption)
+        if transparent_bg:
+            panel2_lead = (
+                f"{main_prefix} Main {isolated_subject} on transparent background "
+                f"(ignore any background from {pic_desc}):"
+            )
+        else:
+            panel2_lead = f"{main_prefix} Main full-bleed scene:"
         shifted_items.append({
             "label": "object",
-            "caption": f"{main_prefix} Main full-bleed scene: {body_summary or orig_summary_caption}".strip(),
+            "caption": f"{panel2_lead} {body_summary or orig_summary_caption}".strip(),
             "bbox": [my0, mx0, my1, mx1],
         })
 
@@ -504,7 +551,10 @@ def build_diptych_prompt(payload: dict, reference: dict, plan: dict) -> str:
     if manga:
         new_caption = f"{lead} {body}".strip()
     else:
-        new_caption = f"{lead} {main_prefix} {body}".strip()
+        if transparent_bg and "transparent background" not in (body or "").lower():
+            new_caption = f"{lead} {main_prefix} transparent background, {body}".strip()
+        else:
+            new_caption = f"{lead} {main_prefix} {body}".strip()
         summary["meta"] = ["full color", "anime style", "multi_panel", orient_meta]
         summary["canvas"] = "multi_panel"
     summary["caption"] = f"{triggers}, {new_caption}".strip(", ") if triggers else new_caption

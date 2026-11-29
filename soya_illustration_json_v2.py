@@ -772,7 +772,8 @@ class SoyaMossPromptEncodeV2_mdsoya:
                 "samples": encoded_canvas,
                 "noise_mask": mask_tensor.unsqueeze(1),
             }
-            prompt = build_diptych_prompt(payload, reference, plan)
+            transparent_bg = getattr(vae, "output_channels", 3) == 4
+            prompt = build_diptych_prompt(payload, reference, plan, transparent_bg=transparent_bg)
             strength = float(reference.get("strength", 1.5))
             conditioning = encode_moss_edit(
                 clip, prompt, None, vl_tensors,
@@ -791,9 +792,9 @@ class SoyaMossPromptEncodeV2_mdsoya:
                     )
             conditioning = node_helpers.conditioning_set_values(conditioning, meta)
             logging.info(
-                "[MOSS:DIPTYCH] pictures=%d side=%s strip=%dx%d layout=%s fill=%.0f%% total=%dx%d strength=%.2f",
+                "[MOSS:DIPTYCH] pictures=%d side=%s strip=%dx%d layout=%s fill=%.0f%% total=%dx%d strength=%.2f rgba=%s",
                 len(pil_images), plan["side"], plan["strip_w"], plan["strip_h"],
-                plan["layout"], plan["fill_ratio"] * 100.0, plan["total_w"], plan["total_h"], strength,
+                plan["layout"], plan["fill_ratio"] * 100.0, plan["total_w"], plan["total_h"], strength, transparent_bg,
             )
             return (conditioning,)
         import folder_paths
@@ -859,11 +860,21 @@ class SoyaMossOptionalLoraV2_mdsoya:
     def load(self, model, lora_name, strength, prompt_json):
         import folder_paths
         from .soya_batch_lora_loader import SoyaBatchLoraLoader_mdsoya
+        from .soya_moss_diptych import diptych_optional_lora_strength, is_rgba_lora_name
         from .soya_moss_spatial_lora import _BASE_KEY, _KEY, attach_spatial_lora
-        strength = float(strength)
-        if not strength:
+        raw_strength = float(strength)
+        if not raw_strength:
             self._lora_loader = None
             return (model,)
+        strength = raw_strength
+        if is_rgba_lora_name(lora_name) and isinstance(prompt_json, str) and prompt_json.lstrip().startswith("{"):
+            payload = read_payload(prompt_json)
+            strength = diptych_optional_lora_strength(lora_name, raw_strength, payload)
+            if strength != raw_strength:
+                logging.info(
+                    "[MOSS:DIPTYCH] scaled RGBA LoRA %s strength %.2f -> %.2f",
+                    lora_name, raw_strength, strength,
+                )
         path = folder_paths.get_full_path_or_raise("loras", lora_name)
         if getattr(self, "_lora_loader", None) is None:
             self._lora_loader = SoyaBatchLoraLoader_mdsoya()
