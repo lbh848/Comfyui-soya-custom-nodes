@@ -20,13 +20,16 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageOps
 
-BORDER_PX = 4
+BORDER_PX = 16
 BORDER_COLOR = (24, 24, 28)
-SEP_COLOR = (180, 180, 180)
+STRIP_BG_COLOR = (24, 24, 28)
+SEP_COLOR = (96, 96, 104)
 DEFAULT_REF_MP = 0.30
 MIN_REF_MP = 0.20
 MAX_REF_MP = 0.60
 SOFT_TOTAL_MAX_MP = 2.45
+MIN_STRIP_PX = 224
+MAX_BOOST_STRIP_PX = 320
 DEFAULT_SHIFT = 2.0
 
 DIPTYCH_LATENT_KEY = "_soya_diptych_latent"
@@ -169,49 +172,74 @@ def _best_strip_boxes(
 
 
 def _plan_for_side(
-    ratios: list[float], main_w: int, main_h: int, target_px: float, side: str
+    ratios: list[float], main_w: int, main_h: int, target_px: float, side: str,
+    *, max_strip_px: int | None = None,
 ) -> tuple[dict, float, float]:
-    if side == "left":
-        strip_h = main_h
-        strip_w = max(128, int(round((target_px / strip_h) / 16.0)) * 16)
-        total_w, total_h = strip_w + main_w, main_h
-        crop_x0, crop_y0 = strip_w, 0
-    else:
-        strip_w = main_w
-        strip_h = max(128, int(round((target_px / strip_w) / 16.0)) * 16)
-        total_w, total_h = main_w, strip_h + main_h
-        crop_x0, crop_y0 = 0, strip_h
+    def _build(thick: int) -> tuple[dict, float, float]:
+        if side == "left":
+            strip_h = main_h
+            strip_w = thick
+            total_w, total_h = strip_w + main_w, main_h
+            crop_x0, crop_y0 = strip_w, 0
+        else:
+            strip_w = main_w
+            strip_h = thick
+            total_w, total_h = main_w, strip_h + main_h
+            crop_x0, crop_y0 = 0, strip_h
 
-    use_w = strip_w - BORDER_PX if side == "left" else strip_w
-    use_h = strip_h - BORDER_PX if side == "top" else strip_h
-    layout_name, boxes, fill_ratio, pack_score = _best_strip_boxes(ratios, use_w, use_h)
+        use_w = max(32, strip_w - BORDER_PX) if side == "left" else strip_w
+        use_h = max(32, strip_h - BORDER_PX) if side == "top" else strip_h
+        layout_name, boxes, fill_ratio, pack_score = _best_strip_boxes(ratios, use_w, use_h)
 
-    dx = crop_x0 + (main_w // 2) - (total_w // 2)
-    dy = crop_y0 + (main_h // 2) - (total_h // 2)
-    main_norm = (
-        crop_y0 / total_h,
-        crop_x0 / total_w,
-        (crop_y0 + main_h) / total_h,
-        (crop_x0 + main_w) / total_w,
-    )
-    aspect = max(total_w / max(1, total_h), total_h / max(1, total_w))
-    plan = {
-        "side": side,
-        "layout": layout_name,
-        "boxes": boxes,
-        "fill_ratio": round(fill_ratio, 3),
-        "strip_w": strip_w,
-        "strip_h": strip_h,
-        "main_w": main_w,
-        "main_h": main_h,
-        "total_w": total_w,
-        "total_h": total_h,
-        "main_crop_box": (crop_x0, crop_y0, crop_x0 + main_w, crop_y0 + main_h),
-        "dx": dx,
-        "dy": dy,
-        "main_norm": main_norm,
-    }
-    return plan, pack_score, aspect
+        dx = crop_x0 + (main_w // 2) - (total_w // 2)
+        dy = crop_y0 + (main_h // 2) - (total_h // 2)
+        main_norm = (
+            crop_y0 / total_h,
+            crop_x0 / total_w,
+            (crop_y0 + main_h) / total_h,
+            (crop_x0 + main_w) / total_w,
+        )
+        aspect = max(total_w / max(1, total_h), total_h / max(1, total_w))
+        plan = {
+            "side": side,
+            "layout": layout_name,
+            "boxes": boxes,
+            "fill_ratio": round(fill_ratio, 3),
+            "strip_w": strip_w,
+            "strip_h": strip_h,
+            "main_w": main_w,
+            "main_h": main_h,
+            "total_w": total_w,
+            "total_h": total_h,
+            "main_crop_box": (crop_x0, crop_y0, crop_x0 + main_w, crop_y0 + main_h),
+            "dx": dx,
+            "dy": dy,
+            "main_norm": main_norm,
+        }
+        return plan, pack_score, aspect
+
+    span = main_h if side == "left" else main_w
+    min_thick = MIN_STRIP_PX
+    if max_strip_px is not None:
+        min_thick = min(min_thick, max(160, max_strip_px))
+    base_thick = max(min_thick, int(round((target_px / span) / 16.0)) * 16)
+    if max_strip_px is not None:
+        base_thick = min(base_thick, max(160, max_strip_px))
+    plan, score, aspect = _build(base_thick)
+
+    # When 1..2 tall portraits sit inside a long strip with low fill (<40%),
+    # gently widen the strip within the soft total-MP ceiling so references
+    # stay sharp instead of collapsing into a tiny postage stamp.
+    if plan["fill_ratio"] < 0.40:
+        cap = MAX_BOOST_STRIP_PX
+        if max_strip_px is not None:
+            cap = min(cap, max_strip_px)
+        boost_thick = min(cap, int(round(((target_px * 1.5) / span) / 16.0)) * 16)
+        if boost_thick > base_thick:
+            boosted, b_score, b_aspect = _build(boost_thick)
+            if b_aspect <= 2.15 or b_aspect <= aspect:
+                return boosted, b_score, b_aspect
+    return plan, score, aspect
 
 
 def plan_diptych_canvas(
@@ -236,19 +264,30 @@ def plan_diptych_canvas(
 
     # Keep high-res manga pages within a safe total-pixel ceiling while preserving legibility.
     main_mp = (main_w * main_h) / (1024.0 * 1024.0)
+    remaining_mp = max(0.22, SOFT_TOTAL_MAX_MP - main_mp)
     if main_mp + mp > SOFT_TOTAL_MAX_MP:
-        mp = max(0.22, min(mp, SOFT_TOTAL_MAX_MP - main_mp))
+        mp = min(mp, remaining_mp)
 
     target_px = mp * 1024.0 * 1024.0
+    max_px = max(target_px, remaining_mp * 1024.0 * 1024.0)
+    max_left_px = max(160, int(max_px / main_h // 16) * 16)
+    max_top_px = max(160, int(max_px / main_w // 16) * 16)
     ratios = [max(1, w) / max(1, h) for w, h in (image_sizes or [(1, 1)])]
 
     requested_side = str(side or "auto").strip().lower()
-    if requested_side in ("left", "top"):
-        plan, _, _ = _plan_for_side(ratios, main_w, main_h, target_px, requested_side)
+    if requested_side == "left":
+        plan, _, _ = _plan_for_side(ratios, main_w, main_h, target_px, "left", max_strip_px=max_left_px)
+        return plan
+    if requested_side == "top":
+        plan, _, _ = _plan_for_side(ratios, main_w, main_h, target_px, "top", max_strip_px=max_top_px)
         return plan
 
-    left_plan, left_score, left_aspect = _plan_for_side(ratios, main_w, main_h, target_px, "left")
-    top_plan, top_score, top_aspect = _plan_for_side(ratios, main_w, main_h, target_px, "top")
+    left_plan, left_score, left_aspect = _plan_for_side(
+        ratios, main_w, main_h, target_px, "left", max_strip_px=max_left_px
+    )
+    top_plan, top_score, top_aspect = _plan_for_side(
+        ratios, main_w, main_h, target_px, "top", max_strip_px=max_top_px
+    )
     max_safe_aspect = 2.15
     left_safe = left_aspect <= max_safe_aspect
     top_safe = top_aspect <= max_safe_aspect
@@ -267,13 +306,17 @@ def build_diptych_canvas_and_mask(
     total_w, total_h = plan["total_w"], plan["total_h"]
     side = plan["side"]
 
-    strip = Image.new("RGB", (strip_w, strip_h), (255, 255, 255))
+    # Fill unused strip area with dark neutral matte (matching the full-VAE-token
+    # 16px divider) so MOSS never sees an empty white margin bleeding across the seam.
+    strip = Image.new("RGB", (strip_w, strip_h), STRIP_BG_COLOR)
     draw = ImageDraw.Draw(strip)
     for im, (bx, by, bw, bh) in zip(images, plan["boxes"]):
         nw, nh = _fit_size(im.width, im.height, bw, bh)
         resized = im.resize((nw, nh), Image.LANCZOS)
-        strip.paste(resized, (bx + (bw - nw) // 2, by + (bh - nh) // 2))
-        draw.rectangle([bx, by, bx + bw - 1, by + bh - 1], outline=SEP_COLOR, width=1)
+        px = bx + (bw - nw) // 2
+        py = by + (bh - nh) // 2
+        strip.paste(resized, (px, py))
+        draw.rectangle([px, py, px + nw - 1, py + nh - 1], outline=SEP_COLOR, width=1)
 
     if side == "left":
         draw.rectangle([strip_w - BORDER_PX, 0, strip_w - 1, strip_h - 1], fill=BORDER_COLOR)
@@ -348,17 +391,19 @@ def build_diptych_prompt(payload: dict, reference: dict, plan: dict) -> str:
     mx0, my0, mx1, my1 = x0_m - cx, y0_m - cy, x1_m - cx, y1_m - cy
     dx, dy = plan["dx"], plan["dy"]
 
+    pic_desc = "Picture 1" if n_pics == 1 else f"Picture 1 through Picture {n_pics}"
+
     if side == "left":
         ref_bbox = [-cy, -cx, cy, mx0]
-        ref_pos_desc = "a narrow vertical character reference strip along the left edge separated by a solid dark vertical divider line"
-        main_pos_desc = "the full-bleed main region filling the entire right area immediately from the divider line with no white margin"
+        ref_pos_desc = "a narrow dark-framed vertical character reference strip along the left edge ending at a thick solid dark vertical divider line"
+        main_pos_desc = "the full-bleed main illustration filling the entire right region immediately from the dark divider edge with no white margin, no extra divider, and no reference sheet inside it"
         main_prefix = "PANEL 2 (right)."
         ref_panel_prefix = "PANEL 1 (left)."
         orient_meta = "side-by-side"
     else:
         ref_bbox = [-cy, -cx, my0, cx]
-        ref_pos_desc = "a compact horizontal character reference strip along the top edge separated by a solid dark horizontal divider line"
-        main_pos_desc = "the full-bleed main region filling the entire lower area immediately below the divider line with no white margin"
+        ref_pos_desc = "a compact dark-framed horizontal character reference strip along the top edge ending at a thick solid dark horizontal divider line"
+        main_pos_desc = "the full-bleed main illustration filling the entire lower region immediately below the dark divider edge with no white margin, no extra divider, and no reference sheet inside it"
         main_prefix = "PANEL 2 (bottom)."
         ref_panel_prefix = "PANEL 1 (top)."
         orient_meta = "top-and-bottom"
@@ -372,7 +417,7 @@ def build_diptych_prompt(payload: dict, reference: dict, plan: dict) -> str:
         shifted_items.append({
             "label": "object",
             "caption": (
-                f"Character reference strip ({ref_pos_desc}) showing Picture 1 through Picture {n_pics} on white."
+                f"Dark-framed character reference strip ({ref_pos_desc}) showing {pic_desc}."
             ),
             "bbox": ref_bbox,
         })
@@ -380,7 +425,7 @@ def build_diptych_prompt(payload: dict, reference: dict, plan: dict) -> str:
         shifted_items.append({
             "label": "object",
             "caption": (
-                f"{ref_panel_prefix} Clean character reference strip displaying Picture 1 through Picture {n_pics} on white."
+                f"{ref_panel_prefix} Dark-framed character reference strip displaying {pic_desc}."
             ),
             "bbox": ref_bbox,
         })
@@ -427,7 +472,7 @@ def build_diptych_prompt(payload: dict, reference: dict, plan: dict) -> str:
     orig_caption = str(summary.get("caption") or "").strip()
     triggers, body = _split_leading_triggers(orig_caption)
     lead = (
-        f"Two-region layout with {ref_pos_desc} showing Picture 1 through Picture {n_pics} on white, "
+        f"Two-region layout with {ref_pos_desc} showing {pic_desc}, "
         f"and {main_pos_desc}."
     )
     if not marked and n_pics >= 1:
