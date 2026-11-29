@@ -55,34 +55,41 @@ def _snap(samples, snap):
     return comfy.utils.common_upscale(samples, nw, nh, "area", "disabled")
 
 
-def encode_moss_edit(clip, prompt, vae=None, images=None, *, sequential_offload=False):
-    """Encode ``prompt`` plus reference IMAGE tensors for a MOSS edit LoRA.
+def encode_moss_edit(clip, prompt, vae=None, images=None, *, sequential_offload=False, image_strength=1.0):
+    """Encode ``prompt`` plus reference IMAGE tensors for a MOSS edit / diptych pass.
 
     ``images`` is an ordered list (Picture 1, Picture 2, ...). The MOSS Qwen3.5
     text encoder receives the page through its vision tower; when ``vae`` is
     given, each image is also attached as a VAE reference latent under
     ``reference_latents`` for the model's own index_timestep_zero method.
+    ``image_strength`` scales vision-token attention via log-weight bias
+    (matching ComfyUI's ``TextEncodeMOSSImageEdit``).
     """
+    import torch
+    import comfy.text_encoders.qwen_vl
+
     images_vl = []
     ref_latents = []
     image_prompt = ""
+    strength = float(image_strength)
 
     for image in (images or []):
         if image is None:
             continue
         samples = image.movedim(-1, 1)
-        images_vl.append(_fit_area(samples, VLM_MAX_PIXELS).movedim(1, -1))
+        if strength > 0.0:
+            images_vl.append(_fit_area(samples, VLM_MAX_PIXELS).movedim(1, -1))
+            image_prompt += (
+                "Picture {}: <|vision_start|><|image_pad|><|vision_end|>".format(
+                    len(images_vl)
+                )
+            )
         if vae is not None:
             # no resize: the reference's resolution is the caller's call
             s = _snap(samples, REF_SNAP)
             from .soya_model_memory import model_phase
             with model_phase(vae.patcher, sequential_offload, "reference VAE"):
                 ref_latents.append(vae.encode(s.movedim(1, -1)[:, :, :, :3]))
-        image_prompt += (
-            "Picture {}: <|vision_start|><|image_pad|><|vision_end|>".format(
-                len(images_vl)
-            )
-        )
 
     # MOSS's own template (user turn + open think block), applied by the
     # moss_image tokenizer: the trained LoRA saw the Picture markers at the
@@ -91,6 +98,18 @@ def encode_moss_edit(clip, prompt, vae=None, images=None, *, sequential_offload=
     from .soya_model_memory import model_phase
     with model_phase(clip.patcher, sequential_offload, "text encoder"):
         conditioning = clip.encode_from_tokens_scheduled(tokens)
+    if len(images_vl) > 0 and strength > 0.0 and strength != 1.0:
+        weight = math.log(strength)
+        bias = []
+        for t in next(iter(tokens.values()))[0]:
+            if isinstance(t[0], dict):
+                _, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_images(t[0]["data"], patch_size=16)
+                bias += [weight] * (int(grid[0, 1] * grid[0, 2]) // 4)
+            else:
+                bias.append(0.0)
+        conditioning = node_helpers.conditioning_set_values(
+            conditioning, {"context_attention_bias": torch.tensor([bias])}
+        )
     if len(ref_latents) > 0:
         conditioning = node_helpers.conditioning_set_values(
             conditioning, {"reference_latents": ref_latents}, append=True

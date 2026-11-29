@@ -136,7 +136,16 @@ def _diffusion_wrapper(executor, *args, **kwargs):
     ref_count = (sum(r.shape[-2] * r.shape[-1] for r in refs)
                  if method in ("index", "index_timestep_zero") else 0)
     sequence_length = height * width + context.shape[1] + ref_count
-    weights = token_weights(runtime.boxes, height, width, x.device, x.dtype)
+    active_boxes = runtime.boxes
+    main_norm = options.get("soya_moss_diptych_main_norm")
+    if isinstance(main_norm, (tuple, list)) and len(main_norm) == 4:
+        ny0, nx0, ny1, nx1 = (float(v) for v in main_norm)
+        nh, nw = ny1 - ny0, nx1 - nx0
+        active_boxes = [
+            [(ny0 + y0 * nh, nx0 + x0 * nw, ny0 + y1 * nh, nx0 + x1 * nw) for y0, x0, y1, x1 in regions]
+            for regions in runtime.boxes
+        ]
+    weights = token_weights(active_boxes, height, width, x.device, x.dtype)
     regions = [(indices, weight.index_select(0, indices))
                for weight in weights for indices in [(weight > 0).nonzero().flatten()]]
     handles, force_forward = [], []

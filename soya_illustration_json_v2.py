@@ -683,10 +683,14 @@ class SoyaMossReferenceImagesV2_mdsoya:
 
     def images(self, prompt_json):
         import torch
+        from .soya_moss_diptych import is_diptych_reference
         payload = read_payload(prompt_json)
         reference = moss_reference(payload)
-        pictures = [entry for entry in (reference.get("pictures") or []) if isinstance(entry, dict)]
         placeholder = torch.zeros(1, 64, 64, 3)
+        if is_diptych_reference(reference):
+            # Diptych mode decodes all 1..N Base64 assets directly inside SoyaMossPromptEncodeV2_mdsoya.
+            return (placeholder, placeholder, placeholder)
+        pictures = [entry for entry in (reference.get("pictures") or []) if isinstance(entry, dict)]
         megapixels = _moss_reference_megapixels(len(pictures))
         # Keep one slot per Picture: a corrupt/missing asset must not shift the
         # remaining images onto the wrong ``Picture N`` marker.
@@ -710,12 +714,12 @@ class SoyaMossReferenceImagesV2_mdsoya:
 
 
 class SoyaMossPromptEncodeV2_mdsoya:
-    """Dual-mode MOSS text encode: pure layout, or CharRef edit conditioning."""
+    """Dual-mode MOSS text encode: pure layout, diptych reference, or legacy CharRef edit."""
 
     CATEGORY = "Soya/Illustration V2"
     FUNCTION = "encode"
     RETURN_TYPES = ("CONDITIONING",)
-    DESCRIPTION = "Encodes the MOSS layout, or the CharRef reference/edit conditioning."
+    DESCRIPTION = "Encodes the MOSS layout, diptych reference, or legacy CharRef conditioning."
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -740,6 +744,58 @@ class SoyaMossPromptEncodeV2_mdsoya:
             from .soya_model_memory import model_phase
             with model_phase(clip.patcher, sequential_offload, "text encoder"):
                 return (clip.encode_from_tokens_scheduled(clip.tokenize(field_value(payload, "moss", "STRING"))),)
+        from .soya_moss_diptych import (
+            DEFAULT_SHIFT,
+            DIPTYCH_HIRES_POS_KEY,
+            DIPTYCH_LATENT_KEY,
+            DIPTYCH_MAIN_NORM_KEY,
+            DIPTYCH_SHIFT_KEY,
+            build_diptych_canvas_and_mask,
+            build_diptych_prompt,
+            is_diptych_reference,
+            prepare_diptych_inputs,
+        )
+        if is_diptych_reference(reference):
+            import node_helpers
+            from .soya_model_memory import model_phase
+            from .soya_moss_edit import encode_moss_edit
+            if vae is None:
+                raise ValueError("MOSS 레퍼런스(diptych) 실행을 위해 VAE 연결이 필요합니다.")
+            pil_images, vl_tensors, plan = prepare_diptych_inputs(payload, reference, asset_bytes)
+            if not pil_images:
+                with model_phase(clip.patcher, sequential_offload, "text encoder"):
+                    return (clip.encode_from_tokens_scheduled(clip.tokenize(field_value(payload, "moss", "STRING"))),)
+            canvas_tensor, mask_tensor = build_diptych_canvas_and_mask(pil_images, plan)
+            with model_phase(vae.patcher, sequential_offload, "reference VAE"):
+                encoded_canvas = vae.encode(canvas_tensor[:, :, :, :3])
+            diptych_latent = {
+                "samples": encoded_canvas,
+                "noise_mask": mask_tensor.unsqueeze(1),
+            }
+            prompt = build_diptych_prompt(payload, reference, plan)
+            strength = float(reference.get("strength", 1.5))
+            conditioning = encode_moss_edit(
+                clip, prompt, None, vl_tensors,
+                sequential_offload=sequential_offload,
+                image_strength=strength,
+            )
+            meta = {
+                DIPTYCH_LATENT_KEY: diptych_latent,
+                DIPTYCH_SHIFT_KEY: float(reference.get("shift", DEFAULT_SHIFT)),
+                DIPTYCH_MAIN_NORM_KEY: plan["main_norm"],
+            }
+            if _moss_hiresfix_enabled(payload):
+                with model_phase(clip.patcher, sequential_offload, "text encoder"):
+                    meta[DIPTYCH_HIRES_POS_KEY] = clip.encode_from_tokens_scheduled(
+                        clip.tokenize(field_value(payload, "moss", "STRING"))
+                    )
+            conditioning = node_helpers.conditioning_set_values(conditioning, meta)
+            logging.info(
+                "[MOSS:DIPTYCH] pictures=%d side=%s strip=%dx%d layout=%s fill=%.0f%% total=%dx%d strength=%.2f",
+                len(pil_images), plan["side"], plan["strip_w"], plan["strip_h"],
+                plan["layout"], plan["fill_ratio"] * 100.0, plan["total_w"], plan["total_h"], strength,
+            )
+            return (conditioning,)
         import folder_paths
         lora_name = str(reference.get("lora") or "").strip()
         if lora_name and lora_name not in folder_paths.get_filename_list("loras"):
@@ -769,10 +825,12 @@ class SoyaMossNegativeEncodeV2_mdsoya:
         return {"required": {"clip": ("CLIP",), "prompt_json": ("STRING", {"forceInput": True})}}
 
     def encode(self, clip, prompt_json):
+        from .soya_moss_diptych import is_diptych_reference
         payload = read_payload(prompt_json)
         sequential_offload = read_field(payload, "workflow.sequential_offload", False) is True
         negative = field_value(payload, "workflow.negative", "STRING")
-        if moss_reference(payload):
+        reference = moss_reference(payload)
+        if reference and not is_diptych_reference(reference):
             from .soya_moss_edit import encode_moss_edit
             return (encode_moss_edit(clip, negative, None, [], sequential_offload=sequential_offload),)
         from .soya_model_memory import model_phase
@@ -1126,6 +1184,10 @@ def register_illustration_v2(class_mappings, display_mappings):
                     bg_i2i = _resolve_bg_i2i(payload, "moss")
                     if bg_i2i is not None:
                         kwargs["_bg_i2i"] = bg_i2i
+                elif spec["name"] == "SoyaScaleByV2_moss_mdsoya":
+                    if kwargs.get("image") is not None:
+                        from .soya_moss_diptych import crop_diptych_image
+                        kwargs["image"] = crop_diptych_image(kwargs["image"], payload, asset_bytes)
                 elif spec["base"] in {"SoyaHiresfixToggle_mdsoya", "SoyaHiresfixSpectrumToggle_mdsoya"} and sampling["key"] == "ANIMA_HIRESFIX":
                     if str(kwargs["enable"]).strip().lower() in {"true", "1", "yes", "on"}:
                         from .soya_face_tracking import TRACKED_REGION_MASKS
@@ -1221,6 +1283,37 @@ def register_illustration_v2(class_mappings, display_mappings):
                             bg_i2i, encode_vae, sequential_offload=sequential_offload
                         )
                         kwargs["denoise"] = bg_i2i["denoise"]
+                elif spec["name"] == "SoyaKSamplerV2_moss_mdsoya":
+                    from .soya_moss_diptych import (
+                        DEFAULT_SHIFT,
+                        DIPTYCH_LATENT_KEY,
+                        DIPTYCH_MAIN_NORM_KEY,
+                        DIPTYCH_SHIFT_KEY,
+                        apply_diptych_model_options,
+                        extract_diptych_meta,
+                        strip_diptych_conditioning,
+                    )
+                    dmeta = extract_diptych_meta(kwargs.get("positive"))
+                    if DIPTYCH_LATENT_KEY in dmeta:
+                        kwargs["latent_image"] = dmeta[DIPTYCH_LATENT_KEY]
+                        kwargs["model"] = apply_diptych_model_options(
+                            kwargs["model"],
+                            shift=dmeta.get(DIPTYCH_SHIFT_KEY, DEFAULT_SHIFT),
+                            main_norm=dmeta.get(DIPTYCH_MAIN_NORM_KEY),
+                        )
+                    if dmeta:
+                        kwargs["positive"] = strip_diptych_conditioning(kwargs["positive"])
+                if spec["name"] == "SoyaHiresfixToggleV2_moss_mdsoya":
+                    from .soya_moss_diptych import (
+                        DIPTYCH_HIRES_POS_KEY,
+                        extract_diptych_meta,
+                        strip_diptych_conditioning,
+                    )
+                    dmeta = extract_diptych_meta(kwargs.get("positive"))
+                    if DIPTYCH_HIRES_POS_KEY in dmeta:
+                        kwargs["positive"] = dmeta[DIPTYCH_HIRES_POS_KEY]
+                    elif dmeta:
+                        kwargs["positive"] = strip_diptych_conditioning(kwargs["positive"])
                 regions = kwargs.pop("_hires_regions", None)
                 if regions is not None:
                     from .soya_illustration_stages import prepare_hires_model
