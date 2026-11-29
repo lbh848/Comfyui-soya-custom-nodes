@@ -2,8 +2,9 @@
 
 Keeps model/LoRA/CLIP caches 100% intact across changing reference images:
 - Decodes Base64 assets directly from ``payload["assets"]`` in memory (RGBA composited onto white).
-- Packs 1..N references into a minimal-waste justified strip (left for portrait/square, top for landscape)
-  separated from the main canvas by a 4px dark divider line.
+- Packs 1..N references into a minimal-waste justified strip (left for portrait/square with
+  >=25% height-to-width ratio so narrow vertical strips never trigger panel-widening bleed, top for
+  wide landscape) separated from the main canvas by a 16px dark divider and a 16px seam overscan.
 - Shifts MOSS layout bboxes into the combined canvas, wraps single-scene layouts with explicit
   PANEL 1 / PANEL 2 boundaries, and anonymizes character names inside the encoded prompt copy only.
 - Applies AuraFlow shift=2.0 via a shallow model_sampling object patch inside the sampler.
@@ -14,6 +15,7 @@ import copy
 import io
 import json
 import logging
+import math
 import re
 
 import numpy as np
@@ -21,6 +23,7 @@ import torch
 from PIL import Image, ImageDraw, ImageOps
 
 BORDER_PX = 16
+SEAM_PAD_PX = 16
 BORDER_COLOR = (24, 24, 28)
 STRIP_BG_COLOR = (24, 24, 28)
 SEP_COLOR = (96, 96, 104)
@@ -30,6 +33,7 @@ MAX_REF_MP = 0.60
 SOFT_TOTAL_MAX_MP = 2.45
 MIN_STRIP_PX = 224
 MAX_BOOST_STRIP_PX = 320
+MIN_LEFT_STRIP_HEIGHT_RATIO = 0.25
 DEFAULT_SHIFT = 2.0
 
 DIPTYCH_LATENT_KEY = "_soya_diptych_latent"
@@ -173,19 +177,21 @@ def _best_strip_boxes(
 
 def _plan_for_side(
     ratios: list[float], main_w: int, main_h: int, target_px: float, side: str,
-    *, max_strip_px: int | None = None,
+    *, min_strip_px: int | None = None, max_strip_px: int | None = None,
 ) -> tuple[dict, float, float]:
     def _build(thick: int) -> tuple[dict, float, float]:
         if side == "left":
             strip_h = main_h
             strip_w = thick
-            total_w, total_h = strip_w + main_w, main_h
-            crop_x0, crop_y0 = strip_w, 0
+            total_w, total_h = strip_w + SEAM_PAD_PX + main_w, main_h
+            gen_x0, gen_y0 = strip_w, 0
+            crop_x0, crop_y0 = strip_w + SEAM_PAD_PX, 0
         else:
             strip_w = main_w
             strip_h = thick
-            total_w, total_h = main_w, strip_h + main_h
-            crop_x0, crop_y0 = 0, strip_h
+            total_w, total_h = main_w, strip_h + SEAM_PAD_PX + main_h
+            gen_x0, gen_y0 = 0, strip_h
+            crop_x0, crop_y0 = 0, strip_h + SEAM_PAD_PX
 
         use_w = max(32, strip_w - BORDER_PX) if side == "left" else strip_w
         use_h = max(32, strip_h - BORDER_PX) if side == "top" else strip_h
@@ -211,6 +217,7 @@ def _plan_for_side(
             "main_h": main_h,
             "total_w": total_w,
             "total_h": total_h,
+            "gen_box": (gen_x0, gen_y0, total_w, total_h),
             "main_crop_box": (crop_x0, crop_y0, crop_x0 + main_w, crop_y0 + main_h),
             "dx": dx,
             "dy": dy,
@@ -219,7 +226,7 @@ def _plan_for_side(
         return plan, pack_score, aspect
 
     span = main_h if side == "left" else main_w
-    min_thick = MIN_STRIP_PX
+    min_thick = MIN_STRIP_PX if min_strip_px is None else max(MIN_STRIP_PX, int(min_strip_px))
     if max_strip_px is not None:
         min_thick = min(min_thick, max(160, max_strip_px))
     base_thick = max(min_thick, int(round((target_px / span) / 16.0)) * 16)
@@ -231,7 +238,7 @@ def _plan_for_side(
     # gently widen the strip within the soft total-MP ceiling so references
     # stay sharp instead of collapsing into a tiny postage stamp.
     if plan["fill_ratio"] < 0.40:
-        cap = MAX_BOOST_STRIP_PX
+        cap = max(MAX_BOOST_STRIP_PX, min_thick)
         if max_strip_px is not None:
             cap = min(cap, max_strip_px)
         boost_thick = min(cap, int(round(((target_px * 1.5) / span) / 16.0)) * 16)
@@ -270,25 +277,42 @@ def plan_diptych_canvas(
 
     target_px = mp * 1024.0 * 1024.0
     max_px = max(target_px, remaining_mp * 1024.0 * 1024.0)
-    max_left_px = max(160, int(max_px / main_h // 16) * 16)
+    # A vertical left strip narrower than 25% of main_h triggers MOSS's
+    # side-by-side panel prior, causing the model to paint an extra reference
+    # column inside the generated main region.
+    min_left_px = max(
+        MIN_STRIP_PX,
+        int(math.ceil((main_h * MIN_LEFT_STRIP_HEIGHT_RATIO) / 16.0)) * 16,
+    )
+    max_left_px = max(min_left_px, int(max_px / main_h // 16) * 16)
     max_top_px = max(160, int(max_px / main_w // 16) * 16)
     ratios = [max(1, w) / max(1, h) for w, h in (image_sizes or [(1, 1)])]
 
     requested_side = str(side or "auto").strip().lower()
     if requested_side == "left":
-        plan, _, _ = _plan_for_side(ratios, main_w, main_h, target_px, "left", max_strip_px=max_left_px)
+        plan, _, _ = _plan_for_side(
+            ratios, main_w, main_h, target_px, "left",
+            min_strip_px=min_left_px, max_strip_px=max_left_px,
+        )
         return plan
     if requested_side == "top":
         plan, _, _ = _plan_for_side(ratios, main_w, main_h, target_px, "top", max_strip_px=max_top_px)
         return plan
 
     left_plan, left_score, left_aspect = _plan_for_side(
-        ratios, main_w, main_h, target_px, "left", max_strip_px=max_left_px
+        ratios, main_w, main_h, target_px, "left",
+        min_strip_px=min_left_px, max_strip_px=max_left_px,
     )
     top_plan, top_score, top_aspect = _plan_for_side(
         ratios, main_w, main_h, target_px, "top", max_strip_px=max_top_px
     )
     max_safe_aspect = 2.15
+    # Keep portrait/square canvases on the left whenever aspect stays safe:
+    # a top strip pushes standing subjects (bunny ears, hats, high hair) upward
+    # across the seam and crops them off, regardless of reference image ratio.
+    if main_h >= main_w and left_aspect <= max_safe_aspect:
+        return left_plan
+
     left_safe = left_aspect <= max_safe_aspect
     top_safe = top_aspect <= max_safe_aspect
     if left_safe != top_safe:
@@ -328,7 +352,7 @@ def build_diptych_canvas_and_mask(
     canvas_tensor = _pil_to_comfy_tensor(canvas)
 
     mask = torch.zeros((1, total_h, total_w), dtype=torch.float32)
-    x0, y0, x1, y1 = plan["main_crop_box"]
+    x0, y0, x1, y1 = plan.get("gen_box") or plan["main_crop_box"]
     mask[:, y0:y1, x0:x1] = 1.0
     return canvas_tensor, mask
 
@@ -387,7 +411,7 @@ def build_diptych_prompt(payload: dict, reference: dict, plan: dict) -> str:
     side = plan["side"]
     total_w, total_h = plan["total_w"], plan["total_h"]
     cx, cy = total_w // 2, total_h // 2
-    x0_m, y0_m, x1_m, y1_m = plan["main_crop_box"]
+    x0_m, y0_m, x1_m, y1_m = plan.get("gen_box") or plan["main_crop_box"]
     mx0, my0, mx1, my1 = x0_m - cx, y0_m - cy, x1_m - cx, y1_m - cy
     dx, dy = plan["dx"], plan["dy"]
 
