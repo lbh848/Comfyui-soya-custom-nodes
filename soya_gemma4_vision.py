@@ -11,21 +11,38 @@ from .soya_illustration_json_v2 import image_tensor
 from .soya_gemma4_context import fit_history
 
 DEFAULT_VRAM_HEADROOM_MIB = 2048
+MAX_IMAGES = 10
+SUPPORTED_SCHEMAS = ("soya.gemma4.vision.v1", "soya.gemma4.vision.v2")
+
+
+def _decode_image_asset(asset, label):
+    if not isinstance(asset, dict) or not all(key in asset for key in ("encoding", "data", "sha256")):
+        raise ValueError(f"{label} requires encoding, data, and sha256.")
+    return image_tensor({"assets": {label: asset}}, label)
 
 
 def decode_request(prompt_json):
     payload = json.loads(prompt_json)
-    if not isinstance(payload, dict) or payload.get("schema") != "soya.gemma4.vision.v1":
-        raise ValueError("Expected a soya.gemma4.vision.v1 JSON request.")
+    if not isinstance(payload, dict) or payload.get("schema") not in SUPPORTED_SCHEMAS:
+        raise ValueError("Expected a soya.gemma4.vision.v1 or soya.gemma4.vision.v2 JSON request.")
     prompt = payload.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be a non-empty string.")
+    history_ranges = payload.get("history_ranges", [])
     asset = payload.get("image")
+    assets = payload.get("images")
+    if asset is not None and assets is not None:
+        raise ValueError("Specify either image or images, not both.")
+    if assets is not None:
+        if not isinstance(assets, list):
+            raise ValueError("images must be a list of image assets.")
+        if len(assets) > MAX_IMAGES:
+            raise ValueError(f"At most {MAX_IMAGES} images are supported.")
+        images = [_decode_image_asset(item, f"images[{index}]") for index, item in enumerate(assets)]
+        return images, prompt, history_ranges
     if asset is None:
-        return None, prompt, payload.get("history_ranges", [])
-    if not isinstance(asset, dict) or not all(key in asset for key in ("encoding", "data", "sha256")):
-        raise ValueError("image requires encoding, data, and sha256.")
-    return image_tensor({"assets": {"image": asset}}, "image"), prompt, payload.get("history_ranges", [])
+        return [], prompt, history_ranges
+    return [_decode_image_asset(asset, "image")], prompt, history_ranges
 
 
 class SoyaGemma4Vision_mdsoya:
@@ -68,7 +85,7 @@ class SoyaGemma4Vision_mdsoya:
                 preload_only=False, vram_headroom_mib=DEFAULT_VRAM_HEADROOM_MIB):
         if str(reasoning_budget) not in ("1024", "2048", "4096"):
             raise ValueError("Gemma reasoning budget must be 1024, 2048, or 4096 tokens")
-        image, prompt, history_ranges = (None, "", []) if preload_only else decode_request(prompt_json)
+        images, prompt, history_ranges = ([], "", []) if preload_only else decode_request(prompt_json)
         del prompt_json
         try:
             start_class = nodes.NODE_CLASS_MAPPINGS["StartLlamaCppServer"]
@@ -106,8 +123,9 @@ class SoyaGemma4Vision_mdsoya:
         if preload_only:
             return {"ui": {"text": ["공방-로컬 LLM 로드 완료"]}, "result": ("공방-로컬 LLM 로드 완료",)}
         server_url = manager.server_url
+        image_inputs = {f"image_{index}": tensor for index, tensor in enumerate(images, start=1)}
         options = dict(
-            server_url=server_url, image_1=image, image_amount=0 if image is None else 1,
+            server_url=server_url, **image_inputs, image_amount=len(images),
             include_image_batch=True, thinking_mode=thinking_mode, max_tokens=max_tokens,
             sampling_mode="custom", temperature=temperature, top_p=0.95, top_k=64,
             min_p=0.0, repeat_penalty=1.0, seed=seed,
