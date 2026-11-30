@@ -47,6 +47,67 @@ REUSABLE_BASES = frozenset({
     "SkimmedCFG_LinInterp_CFG_PreCFG", "DCWModelPatch",
     "CLIPSetLastLayer", "CLIPTextEncode",
 })
+SAGE_ATTENTION_BASES = frozenset({"PathchSageAttentionKJ", "CheckpointLoaderKJ"})
+
+
+def _resolve_sage_attention_mode(mode, node_name):
+    """Fall back to disabled when SageAttention or compatible CUDA support is unavailable."""
+    if not mode or str(mode).strip().lower() == "disabled":
+        return "disabled"
+    requested = str(mode).strip()
+    required_modules = (
+        ("sageattention", "sageattn3")
+        if "sageattn3" in requested.lower()
+        else ("sageattention",)
+    )
+    for module_name in required_modules:
+        try:
+            importlib.import_module(module_name)
+        except (ImportError, OSError) as exc:
+            logging.warning(
+                "[Soya:SageAttention] %s: %s unavailable (%s); falling back to disabled",
+                node_name, module_name, exc,
+            )
+            return "disabled"
+    try:
+        import torch
+        device = None
+        try:
+            import comfy.model_management as model_management
+            device = model_management.get_torch_device()
+        except Exception:
+            device = None
+        if device is not None and getattr(device, "type", None) != "cuda":
+            logging.warning(
+                "[Soya:SageAttention] %s: active Comfy device is %s (not CUDA); falling back to disabled",
+                node_name, device,
+            )
+            return "disabled"
+        if not torch.cuda.is_available():
+            logging.warning(
+                "[Soya:SageAttention] %s: CUDA unavailable; falling back to disabled",
+                node_name,
+            )
+            return "disabled"
+        capability_target = (
+            device
+            if device is not None and getattr(device, "type", None) == "cuda"
+            else torch.cuda.current_device()
+        )
+        major, minor = torch.cuda.get_device_capability(capability_target)
+        if major < 8:
+            logging.warning(
+                "[Soya:SageAttention] %s: CUDA compute capability %d.%d < 8.0; falling back to disabled",
+                node_name, major, minor,
+            )
+            return "disabled"
+    except Exception as exc:
+        logging.warning(
+            "[Soya:SageAttention] %s: failed to verify CUDA capability (%s); falling back to disabled",
+            node_name, exc,
+        )
+        return "disabled"
+    return requested
 
 
 def _is_flux2_rgba_vae_file(path):
@@ -1253,6 +1314,10 @@ def register_illustration_v2(class_mappings, display_mappings):
 
             def execute(self, prompt_json, **kwargs):
                 kwargs = self.prepare_inputs(prompt_json, kwargs)
+                if spec["base"] in SAGE_ATTENTION_BASES and "sage_attention" in kwargs:
+                    kwargs["sage_attention"] = _resolve_sage_attention_mode(
+                        kwargs["sage_attention"], spec["name"]
+                    )
                 sequential_offload = kwargs.pop("_sequential_offload", False)
                 if spec["base"] == "SoyaBatchLoraLoader_mdsoya":
                     # Style/background LoRAs stay merged and cached. Only the
