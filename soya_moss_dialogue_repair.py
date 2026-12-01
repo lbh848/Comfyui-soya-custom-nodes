@@ -296,10 +296,23 @@ class SoyaMossDialogueRepairV2_mdsoya:
             prompt_tokens = count_tokens(user_text)
             tokens = clip.tokenize(user_text, thinking=False,
                                    system_prompt=SYSTEM_PROMPT, min_length=1)
-            ids = clip.generate(tokens, do_sample=False, max_length=int(max_new_tokens),
-                                temperature=1.0, top_k=50, top_p=0.95, min_p=0.0,
-                                repetition_penalty=1.0, seed=None,
-                                presence_penalty=0.0, mtp=True)
+            sequential_offload = (
+                (document.get("workflow") or {}).get("sequential_offload") is True
+                if isinstance(document, dict) else False
+            )
+            patcher = getattr(clip, "patcher", None)
+            generate_kwargs = dict(
+                do_sample=False, max_length=int(max_new_tokens),
+                temperature=1.0, top_k=50, top_p=0.95, min_p=0.0,
+                repetition_penalty=1.0, seed=None,
+                presence_penalty=0.0, mtp=True,
+            )
+            if patcher is not None and __package__:
+                from .soya_model_memory import model_phase
+                with model_phase(patcher, sequential_offload, "text encoder", auto_guard=True):
+                    ids = clip.generate(tokens, **generate_kwargs)
+            else:
+                ids = clip.generate(tokens, **generate_kwargs)
             raw = clip.decode(ids)
             corrected = parse_output(raw, len(items))
             accepted = 0

@@ -348,7 +348,7 @@ def _resolve_bg_i2i(payload, mode):
     }
 
 
-def _encode_bg_i2i_latent(bg_i2i, vae, *, sequential_offload=False):
+def _encode_bg_i2i_latent(bg_i2i, vae, *, sequential_offload=False, auto_guard=False):
     """Resize/center-crop the i2i base image to target resolution and VAE-encode it."""
     import comfy.utils
 
@@ -360,9 +360,9 @@ def _encode_bg_i2i_latent(bg_i2i, vae, *, sequential_offload=False):
         pixels = samples.movedim(1, -1)
 
     rgb = pixels[:, :, :, :3]
-    if sequential_offload and hasattr(vae, "patcher") and type(vae).__name__ != "PhaseIO":
+    if (sequential_offload or auto_guard) and hasattr(vae, "patcher") and type(vae).__name__ != "PhaseIO":
         from .soya_model_memory import model_phase
-        with model_phase(vae.patcher, True, "VAE"):
+        with model_phase(vae.patcher, sequential_offload, "VAE", auto_guard=auto_guard):
             latent = vae.encode(rgb)
     else:
         latent = vae.encode(rgb)
@@ -803,7 +803,7 @@ class SoyaMossPromptEncodeV2_mdsoya:
         reference = moss_reference(payload)
         if not reference:
             from .soya_model_memory import model_phase
-            with model_phase(clip.patcher, sequential_offload, "text encoder"):
+            with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
                 return (clip.encode_from_tokens_scheduled(clip.tokenize(field_value(payload, "moss", "STRING"))),)
         from .soya_moss_diptych import (
             DEFAULT_SHIFT,
@@ -824,10 +824,10 @@ class SoyaMossPromptEncodeV2_mdsoya:
                 raise ValueError("MOSS 레퍼런스(diptych) 실행을 위해 VAE 연결이 필요합니다.")
             pil_images, vl_tensors, plan = prepare_diptych_inputs(payload, reference, asset_bytes)
             if not pil_images:
-                with model_phase(clip.patcher, sequential_offload, "text encoder"):
+                with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
                     return (clip.encode_from_tokens_scheduled(clip.tokenize(field_value(payload, "moss", "STRING"))),)
             canvas_tensor, mask_tensor = build_diptych_canvas_and_mask(pil_images, plan)
-            with model_phase(vae.patcher, sequential_offload, "reference VAE"):
+            with model_phase(vae.patcher, sequential_offload, "reference VAE", auto_guard=True):
                 encoded_canvas = vae.encode(canvas_tensor[:, :, :, :3])
             diptych_latent = {
                 "samples": encoded_canvas,
@@ -840,6 +840,7 @@ class SoyaMossPromptEncodeV2_mdsoya:
                 clip, prompt, None, vl_tensors,
                 sequential_offload=sequential_offload,
                 image_strength=strength,
+                auto_guard=True,
             )
             meta = {
                 DIPTYCH_LATENT_KEY: diptych_latent,
@@ -847,7 +848,7 @@ class SoyaMossPromptEncodeV2_mdsoya:
                 DIPTYCH_MAIN_NORM_KEY: plan["main_norm"],
             }
             if _moss_hiresfix_enabled(payload):
-                with model_phase(clip.patcher, sequential_offload, "text encoder"):
+                with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
                     meta[DIPTYCH_HIRES_POS_KEY] = clip.encode_from_tokens_scheduled(
                         clip.tokenize(field_value(payload, "moss", "STRING"))
                     )
@@ -866,7 +867,11 @@ class SoyaMossPromptEncodeV2_mdsoya:
         pictures = [entry for entry in (reference.get("pictures") or []) if isinstance(entry, dict)]
         images = [image for image in (image1, image2, image3) if image is not None][:len(pictures)]
         prompt = _moss_edit_prompt(payload, reference)
-        conditioning = encode_moss_edit(clip, prompt, vae, images, sequential_offload=sequential_offload)
+        conditioning = encode_moss_edit(
+            clip, prompt, vae, images,
+            sequential_offload=sequential_offload,
+            auto_guard=True,
+        )
         logging.info(
             "[MOSS:CHARREF] prompt_head=%r pictures=%d ref_latents=%s",
             prompt[:180], len(pictures), reference_latent_shapes(conditioning),
@@ -894,9 +899,9 @@ class SoyaMossNegativeEncodeV2_mdsoya:
         reference = moss_reference(payload)
         if reference and not is_diptych_reference(reference):
             from .soya_moss_edit import encode_moss_edit
-            return (encode_moss_edit(clip, negative, None, [], sequential_offload=sequential_offload),)
+            return (encode_moss_edit(clip, negative, None, [], sequential_offload=sequential_offload, auto_guard=True),)
         from .soya_model_memory import model_phase
-        with model_phase(clip.patcher, sequential_offload, "text encoder"):
+        with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
             return (clip.encode_from_tokens_scheduled(clip.tokenize(negative)),)
 
 
@@ -1025,7 +1030,7 @@ class SoyaMossSwapTextEncodeV2_mdsoya:
         encoder = split_clip(clip) if has_hangul(text) else clip
         from .soya_model_memory import model_phase
         with model_phase(encoder.patcher, read_field(payload, "workflow.sequential_offload", False) is True,
-                              "text encoder"):
+                         "text encoder", auto_guard=True):
             return (encoder.encode_from_tokens_scheduled(encoder.tokenize(text)),)
 
 
@@ -1067,6 +1072,8 @@ def register_illustration_v2(class_mappings, display_mappings):
         model = spec.get("model")
         clip_device = spec.get("clip_device")
         reuse_outputs = spec["base"] in REUSABLE_BASES
+        is_moss_node = "_moss_" in spec["name"].lower()
+        is_moss_phase_node = is_moss_node and spec["base"] in PHASE_NODES
 
         def base_class():
             if spec["base"] in originals:
@@ -1328,18 +1335,30 @@ def register_illustration_v2(class_mappings, display_mappings):
                     )
                 # The graph owns the shared source; this node no longer needs it.
                 del prompt_json
-                if (sequential_offload and spec["base"] in COMPOSITE_SAMPLERS
+                if ((sequential_offload or is_moss_phase_node) and spec["base"] in COMPOSITE_SAMPLERS
                         and str(kwargs.get("enable", True)).strip().lower() in {"true", "1", "yes", "on"}):
                     from .soya_model_memory import PhaseIO, sequential_sampling_model
                     if kwargs.get("clip") is not None:
-                        kwargs["clip"] = PhaseIO(kwargs["clip"], "text encoder", {"encode_from_tokens", "encode_from_tokens_scheduled"})
+                        kwargs["clip"] = PhaseIO(
+                            kwargs["clip"], "text encoder",
+                            {"encode_from_tokens", "encode_from_tokens_scheduled"},
+                            enabled=sequential_offload, auto_guard=is_moss_phase_node,
+                        )
                     if kwargs.get("vae") is not None:
-                        kwargs["vae"] = PhaseIO(kwargs["vae"], "VAE", {"encode", "encode_tiled", "decode", "decode_tiled"})
+                        kwargs["vae"] = PhaseIO(
+                            kwargs["vae"], "VAE",
+                            {"encode", "encode_tiled", "decode", "decode_tiled"},
+                            enabled=sequential_offload, auto_guard=is_moss_phase_node,
+                        )
                     if spec["base"] == "SoyaFirstSampler_mdsoya":
                         # Preserve the actual input patcher as the character LoRA cache key.
                         kwargs["_sequential_offload"] = True
                     else:
-                        kwargs["model"] = sequential_sampling_model(kwargs["model"])
+                        kwargs["model"] = sequential_sampling_model(
+                            kwargs["model"],
+                            enabled=sequential_offload,
+                            auto_guard=is_moss_phase_node,
+                        )
                 bg_i2i = kwargs.pop("_bg_i2i", None)
                 moss_vae = kwargs.pop("vae", None) if spec["name"] == "SoyaKSamplerV2_moss_mdsoya" else None
                 if bg_i2i is not None:
@@ -1356,7 +1375,9 @@ def register_illustration_v2(class_mappings, display_mappings):
                         if encode_vae is None:
                             raise ValueError("i2i 실행을 위해 VAE 연결이 필요합니다. 배경 전용 워크플로우를 선택하세요.")
                         kwargs["latent_image"] = _encode_bg_i2i_latent(
-                            bg_i2i, encode_vae, sequential_offload=sequential_offload
+                            bg_i2i, encode_vae,
+                            sequential_offload=sequential_offload,
+                            auto_guard=is_moss_node,
                         )
                         kwargs["denoise"] = bg_i2i["denoise"]
                 elif spec["name"] == "SoyaKSamplerV2_moss_mdsoya":
@@ -1417,7 +1438,7 @@ def register_illustration_v2(class_mappings, display_mappings):
                             vae_name=kwargs["vae_name"],
                         )
                     execute = getattr(self._implementation, self._implementation.FUNCTION)
-                    if not sequential_offload or spec["base"] in COMPOSITE_SAMPLERS:
+                    if (not sequential_offload and not is_moss_phase_node) or spec["base"] in COMPOSITE_SAMPLERS:
                         return execute(**kwargs)
                     from .soya_model_memory import model_phase
                     sampling = spec["base"] in {"KSampler", "MossSpectrumKSampler"}
@@ -1427,7 +1448,13 @@ def register_illustration_v2(class_mappings, display_mappings):
                         patcher, phase = kwargs["vae"].patcher, "VAE"
                     else:
                         patcher, phase = kwargs["clip"].patcher, "text encoder"
-                    with model_phase(patcher, True, phase, release_after=sampling):
+                    with model_phase(
+                        patcher,
+                        sequential_offload,
+                        phase,
+                        release_after=sampling,
+                        auto_guard=is_moss_phase_node,
+                    ):
                         return execute(**kwargs)
                 if reuse_outputs:
                     return reuse_resolved_output(

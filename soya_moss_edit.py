@@ -55,7 +55,7 @@ def _snap(samples, snap):
     return comfy.utils.common_upscale(samples, nw, nh, "area", "disabled")
 
 
-def encode_moss_edit(clip, prompt, vae=None, images=None, *, sequential_offload=False, image_strength=1.0):
+def encode_moss_edit(clip, prompt, vae=None, images=None, *, sequential_offload=False, image_strength=1.0, auto_guard=True):
     """Encode ``prompt`` plus reference IMAGE tensors for a MOSS edit / diptych pass.
 
     ``images`` is an ordered list (Picture 1, Picture 2, ...). The MOSS Qwen3.5
@@ -88,7 +88,7 @@ def encode_moss_edit(clip, prompt, vae=None, images=None, *, sequential_offload=
             # no resize: the reference's resolution is the caller's call
             s = _snap(samples, REF_SNAP)
             from .soya_model_memory import model_phase
-            with model_phase(vae.patcher, sequential_offload, "reference VAE"):
+            with model_phase(vae.patcher, sequential_offload, "reference VAE", auto_guard=auto_guard):
                 ref_latents.append(vae.encode(s.movedim(1, -1)[:, :, :, :3]))
 
     # MOSS's own template (user turn + open think block), applied by the
@@ -96,7 +96,7 @@ def encode_moss_edit(clip, prompt, vae=None, images=None, *, sequential_offload=
     # start of the user content.
     tokens = clip.tokenize(image_prompt + prompt, images=images_vl)
     from .soya_model_memory import model_phase
-    with model_phase(clip.patcher, sequential_offload, "text encoder"):
+    with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=auto_guard):
         conditioning = clip.encode_from_tokens_scheduled(tokens)
     if len(images_vl) > 0 and strength > 0.0 and strength != 1.0:
         weight = math.log(strength)
