@@ -112,7 +112,18 @@ def _register_model_folder() -> tuple[str, list[str]]:
         os.makedirs(adapter_dir, exist_ok=True)
     except OSError:
         pass
-    matting_dirs = [adapter_dir, os.path.join(folder_paths.models_dir, "onnx")]
+    matting_dirs: list[str] = []
+    for folder in (FOLDER, "onnx"):
+        if folder in folder_paths.folder_names_and_paths:
+            try:
+                for path in folder_paths.get_folder_paths(folder):
+                    if path and path not in matting_dirs:
+                        matting_dirs.append(path)
+            except Exception:
+                pass
+    for fallback in (adapter_dir, os.path.join(folder_paths.models_dir, "onnx")):
+        if fallback not in matting_dirs:
+            matting_dirs.append(fallback)
     return adapter_dir, matting_dirs
 
 
