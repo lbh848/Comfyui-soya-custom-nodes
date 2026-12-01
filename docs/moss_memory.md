@@ -27,14 +27,18 @@ hires.fix) still run an automatic VRAM pressure check before each CUDA phase:
   quarter of VRAM) above its 256 MB compile-time floor.
 - If currently free VRAM is below the active model's unloaded weights plus its
   phase working margin (for example on 8–16 GB GPUs where Qwen3.5-9B + MOSS
-  DiT + activations + desktop allocations exceed dedicated VRAM), inactive
-  models on the same CUDA device return their VRAM allocations to RAM while
-  retaining DynamicVRAM host caches, and AIMDO raises its headroom to up to
-  3 GiB (capped at half of VRAM) for that phase.
+  DiT + activations + desktop allocations exceed dedicated VRAM), only the
+  estimated VRAM shortfall is freed from inactive models on the same CUDA
+  device (least-recently-used first, at 32 MiB DynamicVRAM page granularity
+  while retaining host caches). Remaining pages of the inactive model stay hot
+  in VRAM and are reused on the next phase via ComfyUI's native block prefetch.
+  AIMDO keeps the 2 GiB headroom floor when the active model fits after partial
+  eviction, and raises it to up to 3 GiB (capped at half of VRAM) only when the
+  single active model still exceeds free VRAM (such as on an 8 GB GPU).
 - After MOSS sampling completes, if free VRAM is below the downstream VAE
-  margin (up to 2.5 GiB, capped at a third of VRAM), the active DiT returns its
-  VRAM allocations before the downstream `VAEDecode` runs; on GPUs with enough
-  headroom left after sampling, the DiT stays warm in VRAM.
+  margin (up to 2.5 GiB, capped at a third of VRAM), only that shortfall is
+  freed from the active DiT before the downstream `VAEDecode` runs; on GPUs
+  with enough headroom left after sampling, the DiT stays fully warm in VRAM.
 
 ## Explicit sequential offloading (`workflow.sequential_offload: true`)
 

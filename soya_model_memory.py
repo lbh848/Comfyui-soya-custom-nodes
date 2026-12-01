@@ -112,7 +112,7 @@ def _unloaded_bytes(patchers, device):
     )
 
 
-def _offload_models(models, device, phase, *, aimdo_enabled=True):
+def _offload_models(models, device, phase, *, aimdo_enabled=True, memory_to_free=None):
     import torch
     import comfy.model_management as model_management
 
@@ -121,49 +121,84 @@ def _offload_models(models, device, phase, *, aimdo_enabled=True):
         if model.loaded_size() > 0 and (model.is_dynamic() or model.offload_device != device)
     ]
     if not models:
-        return
+        return 0
+    partial = memory_to_free is not None
+    if partial:
+        remaining = int(memory_to_free)
+        if remaining <= 0:
+            return 0
+        # Evict least-recently-used models first (loaded_models() is MRU-first).
+        ordered = list(reversed(models))
+    else:
+        remaining = None
+        ordered = models
     started = time.monotonic()
-    logging.info("[Soya:ModelMemory] %s: returning %d model(s) to RAM", phase, len(models))
+    total_freed = 0
+    if partial:
+        logging.info(
+            "[Soya:ModelMemory] %s: freeing %.1f MiB from %d inactive model(s) (partial)",
+            phase, remaining / (1024 ** 2), len(ordered),
+        )
+    else:
+        logging.info("[Soya:ModelMemory] %s: returning %d model(s) to RAM", phase, len(ordered))
     with torch.cuda.device(device):
         # Complete previous work, including prefetch streams, before releasing
         # their VRAM mappings. This is a boundary, never an in-forward hook.
         torch.cuda.synchronize(device)
         if aimdo_enabled:
-            for model in models:
+            for model in ordered:
+                if partial and remaining <= 0:
+                    break
                 before = model.loaded_size()
                 host_before = model.loaded_ram_size() if model.is_dynamic() else None
+                request = remaining if partial else 1e30
                 # detach()/unload_all_models() also discard DynamicVRAM host
                 # buffers. The patcher's VRAM-only API keeps those buffers and
-                # LoRA patch caches registered for the next managed load.
-                model.partially_unload(model.offload_device, 1e30)
+                # LoRA patch caches registered for the next managed load; passing
+                # only the shortfall retains the remaining pages hot in VRAM.
+                freed = model.partially_unload(model.offload_device, request)
+                after = model.loaded_size()
+                actual_freed = max(int(freed or 0), max(0, before - after))
+                total_freed += actual_freed
+                if partial:
+                    remaining -= actual_freed
                 logging.info(
                     "[Soya:ModelMemory] %s: %s VRAM %.1f -> %.1f MiB; host cache retained",
                     phase, type(model.model).__name__, before / (1024 ** 2),
-                    model.loaded_size() / (1024 ** 2),
+                    after / (1024 ** 2),
                 )
                 if host_before is not None:
                     logging.info("[Soya:ModelMemory] %s: host weights %.1f -> %.1f MiB",
                                  phase, host_before / (1024 ** 2), model.loaded_ram_size() / (1024 ** 2))
             model_management.soft_empty_cache()
         else:
-            offload_ids = {model.clone_base_uuid for model in models}
+            offload_ids = {model.clone_base_uuid for model in ordered}
             keep_loaded = [
                 loaded_model for loaded_model in model_management.current_loaded_models
                 if loaded_model.model is not None
                 and loaded_model.model.clone_base_uuid not in offload_ids
             ]
-            before_by_name = [
-                (type(model.model).__name__, model.loaded_size())
-                for model in models
-            ]
-            model_management.free_memory(1e30, device, keep_loaded=keep_loaded, for_dynamic=False)
-            for name, before in before_by_name:
-                logging.info(
-                    "[Soya:ModelMemory] %s: %s unloaded from VRAM (%.1f MiB)",
-                    phase, name, before / (1024 ** 2),
-                )
+            before_by_model = [(model, type(model.model).__name__, model.loaded_size()) for model in ordered]
+            memory_required = (
+                model_management.get_free_memory(device) + remaining
+                if partial else 1e30
+            )
+            model_management.free_memory(memory_required, device, keep_loaded=keep_loaded, for_dynamic=False)
+            for model, name, before in before_by_model:
+                after = model.loaded_size()
+                delta = max(0, before - after)
+                total_freed += delta
+                if delta > 0:
+                    logging.info(
+                        "[Soya:ModelMemory] %s: %s VRAM %.1f -> %.1f MiB",
+                        phase, name, before / (1024 ** 2), after / (1024 ** 2),
+                    )
             model_management.soft_empty_cache()
-    logging.info("[Soya:ModelMemory] %s: handoff completed in %.3fs", phase, time.monotonic() - started)
+    logging.info(
+        "[Soya:ModelMemory] %s: handoff completed in %.3fs (freed %.1f MiB)",
+        phase, time.monotonic() - started, total_freed / (1024 ** 2),
+    )
+    return total_freed
 
 
 @contextmanager
@@ -171,11 +206,11 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
     """Keep the active model on its device and return inactive weights to RAM.
 
     When ``enabled`` is True (explicit sequential offloading), inactive models on
-    the same CUDA device are always returned to RAM and AIMDO reserves 3 GiB of
-    headroom. When ``enabled`` is False and ``auto_guard`` is True, inactive
-    models are returned only when currently free VRAM cannot hold the active
-    model plus its phase working margin, and AIMDO retains a conservative
-    headroom floor so large MOSS runs do not push into WDDM paging.
+    the same CUDA device are fully returned to RAM and AIMDO reserves 3 GiB of
+    headroom. When ``enabled`` is False and ``auto_guard`` is True, only the
+    estimated VRAM shortfall is freed from inactive models (leaving their
+    remaining VBAR pages hot in VRAM), and AIMDO raises its headroom to 3 GiB
+    only when the active model still exceeds free VRAM after offload.
 
     Normal Comfy loaders still perform all uploads and patch registration.
     No model objects, conditioning results, or DynamicVRAM host caches are deleted.
@@ -210,63 +245,85 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
     capacity = torch.cuda.get_device_properties(device).total_memory
 
     pressure = False
+    single_model_tight = False
+    offload_bytes = None
+    active_needed = 0
+    margin = 0
     if enabled:
         should_offload = bool(inactive)
-        target_headroom = min(SEQUENTIAL_HEADROOM_BYTES, capacity // 2)
     else:
         free_vram = model_management.get_free_memory(device)
         active_needed = _unloaded_bytes(active, device)
         margin = _phase_margin_bytes(phase, capacity)
-        pressure = free_vram < active_needed + margin
+        shortfall = (active_needed + margin) - free_vram
+        pressure = shortfall > 0
         should_offload = pressure and bool(inactive)
+        offload_bytes = int(shortfall) if should_offload else 0
         if pressure:
             logging.info(
                 "[Soya:ModelMemory] %s: auto VRAM guard triggered "
-                "(free %.1f MiB < need %.1f + margin %.1f MiB)",
+                "(free %.1f MiB < need %.1f + margin %.1f MiB; shortfall %.1f MiB)",
                 phase,
                 free_vram / (1024 ** 2),
                 active_needed / (1024 ** 2),
                 margin / (1024 ** 2),
+                shortfall / (1024 ** 2),
             )
-            target_headroom = min(SEQUENTIAL_HEADROOM_BYTES, capacity // 2)
-        else:
-            target_headroom = min(AUTO_GUARD_HEADROOM_BYTES, capacity // 4)
 
     aimdo_control = None
     previous_headroom = None
     headroom_changed = False
-    if aimdo_enabled:
-        import comfy_aimdo.control as aimdo_control
-
-        previous_headroom = aimdo_control.get_simple_vram_headroom()
-        # On tight GPUs, leave up to 3 GiB outside AIMDO's tracked allocation
-        # budget for activation bursts and driver/WDDM overhead. When auto_guard
-        # sees sufficient room, keep a lighter floor (up to 2 GiB) above AIMDO's
-        # 256 MB compile-time floor without evicting resident models.
-        headroom = max(previous_headroom, target_headroom)
-        if headroom != previous_headroom:
-            aimdo_control.set_simple_vram_headroom(headroom)
-            headroom_changed = True
-        if enabled or pressure:
-            logging.info("[Soya:ModelMemory] %s: tracked VRAM budget %.1f MiB; headroom %.1f MiB",
-                         phase, max(0, capacity - headroom) / (1024 ** 2), headroom / (1024 ** 2))
     try:
         if should_offload:
-            _offload_models(inactive, device, phase, aimdo_enabled=aimdo_enabled)
+            _offload_models(
+                inactive, device, phase,
+                aimdo_enabled=aimdo_enabled,
+                memory_to_free=None if enabled else offload_bytes,
+            )
+        if aimdo_enabled:
+            import comfy_aimdo.control as aimdo_control
+
+            if enabled:
+                target_headroom = min(SEQUENTIAL_HEADROOM_BYTES, capacity // 2)
+            else:
+                if pressure:
+                    post_offload_free = model_management.get_free_memory(device)
+                    inactive_remaining = sum(patcher.loaded_size() for patcher in inactive)
+                    single_model_tight = (post_offload_free + inactive_remaining) < active_needed + margin
+                if single_model_tight:
+                    # Active model alone still cannot fit with full margin (e.g. 8 GB):
+                    # use the stricter 3 GiB budget so AIMDO streams pages safely.
+                    target_headroom = min(SEQUENTIAL_HEADROOM_BYTES, capacity // 2)
+                else:
+                    # Active model fits after partial offload (or without offload):
+                    # keep a lighter 2 GiB headroom floor so retained inactive pages
+                    # stay hot in VRAM without pushing into WDDM's 256 MB cliff.
+                    target_headroom = min(AUTO_GUARD_HEADROOM_BYTES, capacity // 4)
+            previous_headroom = aimdo_control.get_simple_vram_headroom()
+            headroom = max(previous_headroom, target_headroom)
+            if headroom != previous_headroom:
+                aimdo_control.set_simple_vram_headroom(headroom)
+                headroom_changed = True
+            if enabled or pressure:
+                logging.info("[Soya:ModelMemory] %s: tracked VRAM budget %.1f MiB; headroom %.1f MiB",
+                             phase, max(0, capacity - headroom) / (1024 ** 2), headroom / (1024 ** 2))
         yield
         if release_after:
             # Only release after successful sampling: do not mask an inference
             # failure with another CUDA operation in a finally block.
+            release_bytes = None
             should_release = enabled
             if not should_release and auto_guard:
                 post_free_vram = model_management.get_free_memory(device)
                 min_post_free = min(AUTO_POST_SAMPLE_MIN_FREE_BYTES, capacity // 3)
                 if post_free_vram < min_post_free:
                     should_release = True
+                    release_bytes = int(min_post_free - post_free_vram)
                     logging.info(
-                        "[Soya:ModelMemory] %s complete: auto VRAM guard releasing before downstream VAE "
+                        "[Soya:ModelMemory] %s complete: auto VRAM guard freeing %.1f MiB before downstream VAE "
                         "(free %.1f MiB < %.1f MiB)",
                         phase,
+                        release_bytes / (1024 ** 2),
                         post_free_vram / (1024 ** 2),
                         min_post_free / (1024 ** 2),
                     )
@@ -274,7 +331,11 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
                 active_loaded = [patcher for patcher in model_management.loaded_models()
                                  if patcher is not None and patcher.load_device == device
                                  and patcher.clone_base_uuid in active_ids]
-                _offload_models(active_loaded, device, phase + " complete", aimdo_enabled=aimdo_enabled)
+                _offload_models(
+                    active_loaded, device, phase + " complete",
+                    aimdo_enabled=aimdo_enabled,
+                    memory_to_free=None if enabled else release_bytes,
+                )
     finally:
         # The public setter does not launch or synchronize CUDA work. Restore
         # the user's process setting even when inference raises or is cancelled.
