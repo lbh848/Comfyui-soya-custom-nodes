@@ -46,51 +46,29 @@ edits the set as `STYLE_LORA_DATA`; `workflow.loras` is the stored path.
 `SoyaBatchLoraLoaderV2_bcc18880_mdsoya` and the ANIMA loader wrappers are unchanged; MOSS uses
 dedicated wrapper IDs so existing workflows keep their flat `fields.*` bindings.
 
-### CharRef v2 image references (dual mode)
+### SnapRef Moss image references
 
-Both MOSS workflows also carry a reference path. It is controlled by
-`workflow.reference.activate`; when it is absent the graph behaves exactly like the
-original 8-step/4-step workflows. `moss` stays a pure generation layout: reference
-IDs, picture numbers, LoRA and sampling never enter it.
+Character-capable MOSS workflows (illustration 8-step/4-step and asset 8-step/4-step/4-step RGBA/50-step) carry a SnapRef Moss reference node (`SoyaMossSnapRefV2_mdsoya`). It is controlled by `workflow.reference.activate`; when absent or disabled, the graph runs plain text-to-image without modifying the model. `moss` stays a pure generation layout: reference IDs, adapter weights, and sampling never enter it.
 
 ```json
 "workflow": {
   "...": "...",
   "reference": {
     "activate": true,
+    "mode": "snapref_moss",
+    "adapter": "snapref_moss_v1_pre1.safetensors",
     "pictures": [{"picture": 1, "name": "Alice", "asset": "<sha256>",
                   "source": "<sha256>", "kind": "representative"}],
-    "char": "Alice", "strength": 1.0,
-    "lora": "moss_image_charref_v2.safetensors",
-    "prompt_prefix": "Same character and art style as Picture 1."
+    "char": "Alice", "strength": 1.0, "fidelity": 1.0,
+    "megapixels": 0.5, "background": "auto"
   }
 },
 "assets": {"<sha256>": {"encoding": "base64", "data": "..."}}
 ```
 
-The builder picks reference pictures from the bot's `SNAPREF` drawing settings and the
-`FACE_ID_DIR` card entries: one image per character in multi-character scenes, up to
-three pictures, using `face_only`/`representative` when selected. References share a
-~1MP total latent budget (`SoyaMossReferenceImagesV2_mdsoya`: 1 picture = 1MP,
-2 = 0.5MP each, 3 = 0.33MP each) so the cached reference K/V stays near the
-single-picture size instead of growing with the roster. Multi-character references
-are experimental; the model card notes that only Picture 1 is consistently stable.
-Reference mode only adds the picture conditioning and appends
-`moss_image_charref_v2.safetensors` as the last LoRA. It does not overwrite the
-selected model, sampling values, 4-step LoRA strength, SLG settings, or negative
-prompt; those remain exactly as configured in the preset.
+The builder selects up to four pictures per character from the bot's drawing settings and the `FACE_ID_DIR` card entries (`none`, `face_only`, `face`, `representative`, or `llm`). Transparent embedded assets use their alpha channel directly as the foreground token mask; opaque assets are foreground-matted on CPU via `isnetis.onnx` (`onnxruntime`). Single-character scenes use the exact global TA attention read of SnapRef Moss (`0ppxnhximxr/SnapRef-Moss-PRE1`, Apache-2.0, vendored in `soya_snapref_moss.py`). Multi-character scenes route each character's cached reference K/V to only the image tokens inside that character's MOSS `bbox`, leaving background and unreferenced character tokens untouched.
 
-The graph inserts `SoyaMOSSEditModelPatch_mdsoya` after the UNET loader,
-`SoyaMossReferenceImagesV2_mdsoya` decodes the embedded base64 pictures into three IMAGE
-inputs, and `SoyaMossPromptEncodeV2_mdsoya` builds the CharRef edit conditioning from a
-copy of `moss` at execution time (`Same character and art style as Picture N.` markers
-are not stored). `SoyaMossNegativeEncodeV2_mdsoya` encodes the preset negative prompt in
-both modes. The 4-step workflow's `MOSSLoRA` is replaced by `SoyaMossOptionalLoraV2_mdsoya`,
-which applies the configured strength in both modes; `SkipLayerGuidanceDiTSimple` is
-wrapped by `SoyaMossSkipLayerGuidanceV2_mdsoya`, which passes the configured layer and
-range through unchanged.
-The vendored edit implementation is `soya_moss_edit.py` (MIT, from
-`ostris/ComfyUI-MOSS-Image-Ostris-Edit`), so no external custom-node pack is required.
+`SoyaMossSnapRefV2_mdsoya` sits after `SoyaMossSpatialLoraV2_mdsoya` and any workflow-configured LoRA (`SoyaMossOptionalLoraV2_mdsoya`), and before `SoyaMossSkipLayerGuidanceV2_mdsoya` / `SoyaKSamplerV2_moss_mdsoya` & `SoyaHiresfixToggleV2_moss_mdsoya`, so LoRA patch caches stay intact and Hiresfix automatically reuses the encoded reference K/V cache. `SoyaMossPromptEncodeV2_mdsoya` and `SoyaMossNegativeEncodeV2_mdsoya` perform standard Qwen3.5 text encoding.
 
 ## ANIMA HF, FD and ED references
 

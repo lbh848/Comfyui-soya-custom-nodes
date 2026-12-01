@@ -11,7 +11,6 @@ import io
 import json
 import logging
 import math
-import re
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -648,9 +647,6 @@ class SoyaRenderTargetSelect_mdsoya:
         return model_character, vae_character, sampler_json
 
 
-_MOSS_PICTURE_MARKER = re.compile(r"Same character and art style as Picture \d+\.?\s*", re.IGNORECASE)
-
-
 def moss_reference(payload):
     """The active ``workflow.reference`` object, or an empty dict."""
     reference = read_field(payload, "workflow.reference", {})
@@ -665,122 +661,13 @@ def _moss_hiresfix_enabled(payload):
     return str(value or "").strip().lower() in {"true", "1", "yes", "on"}
 
 
-# CharRef reference latents are cached as attention K/V for the whole run.
-# Two 1MP pictures double that cache (~2.8GB on MOSS) and push a 16GB GPU over
-# the edge, while the model card notes only Picture 1 is consistently stable.
-# Keep the total reference area near the single-picture budget instead.
-MOSS_REFERENCE_TOTAL_MEGAPIXELS = 1.0
-
-
-def _moss_reference_megapixels(count):
-    """Per-picture area budget: 1MP for one, 0.5MP for two, 0.33MP for three."""
-    return MOSS_REFERENCE_TOTAL_MEGAPIXELS / max(1, min(int(count or 0), 3))
-
-
-def _moss_fit_mp(tensor, megapixels=1.0):
-    """Scale an IMAGE tensor to roughly ``megapixels`` megapixels, /16 snapped."""
-    import comfy.utils
-    height, width = int(tensor.shape[1]), int(tensor.shape[2])
-    target = max(0.01, float(megapixels or 1.0)) * 1024 * 1024
-    scale = (target / max(1, height * width)) ** 0.5
-    new_w = max(16, int(round(width * scale / 16)) * 16)
-    new_h = max(16, int(round(height * scale / 16)) * 16)
-    if (new_h, new_w) == (height, width):
-        return tensor
-    return comfy.utils.common_upscale(tensor.movedim(-1, 1), new_w, new_h, "area", "disabled").movedim(1, -1)
-
-
-def _moss_edit_prompt(payload, reference):
-    """Copy the pure MOSS layout and add CharRef Picture markers for encoding.
-
-    The stored/sent ``moss`` document is never modified. Markers are assembled
-    here, at execution time, from ``workflow.reference.pictures``.
-    """
-    layout = copy.deepcopy(read_field(payload, "moss", {}))
-    if not isinstance(layout, dict):
-        return field_value(payload, "moss", "STRING")
-    pictures = [entry for entry in (reference.get("pictures") or []) if isinstance(entry, dict)]
-    by_name = {}
-    for entry in pictures:
-        name = str(entry.get("name") or "").strip().casefold()
-        if name and name not in by_name:
-            try:
-                by_name[name] = int(entry.get("picture") or len(by_name) + 1)
-            except (TypeError, ValueError):
-                by_name[name] = len(by_name) + 1
-    prefix = str(reference.get("prompt_prefix") or "Same character and art style as Picture 1.").strip()
-    character_items = [item for item in (layout.get("items") or [])
-                       if isinstance(item, dict) and item.get("label") == "character"]
-    marked = 0
-    for item in character_items:
-        name = str(item.get("name") or "").strip().casefold()
-        picture = by_name.get(name)
-        if not picture:
-            continue
-        caption = _MOSS_PICTURE_MARKER.sub("", str(item.get("caption") or "")).strip()
-        item["caption"] = f"Same character and art style as Picture {picture}. {caption}".strip()
-        marked += 1
-    if not marked:
-        summary = layout.setdefault("summary", {})
-        if isinstance(summary, dict):
-            caption = _MOSS_PICTURE_MARKER.sub("", str(summary.get("caption") or "")).strip()
-            summary["caption"] = f"{prefix} {caption}".strip()
-    return json.dumps(layout, ensure_ascii=False, separators=(",", ":"))
-
-
-class SoyaMossReferenceImagesV2_mdsoya:
-    """Decode ``workflow.reference.pictures`` into the edit encoder's IMAGE inputs."""
-
-    CATEGORY = "Soya/Illustration V2"
-    FUNCTION = "images"
-    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE")
-    RETURN_NAMES = ("image1", "image2", "image3")
-    OUTPUT_IS_LIST = (False, False, False)
-    DESCRIPTION = "Decodes up to three embedded CharRef pictures from the JSON prompt."
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"prompt_json": ("STRING", {"forceInput": True})}}
-
-    def images(self, prompt_json):
-        import torch
-        from .soya_moss_diptych import is_diptych_reference
-        payload = read_payload(prompt_json)
-        reference = moss_reference(payload)
-        placeholder = torch.zeros(1, 64, 64, 3)
-        if is_diptych_reference(reference):
-            # Diptych mode decodes all 1..N Base64 assets directly inside SoyaMossPromptEncodeV2_mdsoya.
-            return (placeholder, placeholder, placeholder)
-        pictures = [entry for entry in (reference.get("pictures") or []) if isinstance(entry, dict)]
-        megapixels = _moss_reference_megapixels(len(pictures))
-        # Keep one slot per Picture: a corrupt/missing asset must not shift the
-        # remaining images onto the wrong ``Picture N`` marker.
-        tensors = []
-        for entry in pictures[:3]:
-            asset = entry.get("asset")
-            if not isinstance(asset, str) or asset not in (payload.get("assets") or {}):
-                tensors.append(None)
-                continue
-            tensors.append(_moss_fit_mp(image_tensor(payload, asset), megapixels))
-        if pictures:
-            logging.info(
-                "[MOSS:CHARREF] pictures=%d names=%s mp=%.2f shapes=%s",
-                len(pictures), [entry.get("name") for entry in pictures[:3]],
-                megapixels,
-                [None if tensor is None else tuple(tensor.shape) for tensor in tensors],
-            )
-        while len(tensors) < 3:
-            tensors.append(None)
-        return tuple(placeholder if tensor is None else tensor for tensor in tensors)
-
-
 class SoyaMossPromptEncodeV2_mdsoya:
-    """Dual-mode MOSS text encode: pure layout, diptych reference, or legacy CharRef edit."""
+    """Encode the MOSS layout JSON prompt through the loaded Qwen3.5 CLIP."""
 
     CATEGORY = "Soya/Illustration V2"
     FUNCTION = "encode"
     RETURN_TYPES = ("CONDITIONING",)
-    DESCRIPTION = "Encodes the MOSS layout, diptych reference, or legacy CharRef conditioning."
+    DESCRIPTION = "Encodes the MOSS layout JSON prompt into CONDITIONING."
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -789,129 +676,44 @@ class SoyaMossPromptEncodeV2_mdsoya:
                 "clip": ("CLIP",),
                 "prompt_json": ("STRING", {"forceInput": True}),
             },
-            "optional": {
-                "vae": ("VAE",),
-                "image1": ("IMAGE",),
-                "image2": ("IMAGE",),
-                "image3": ("IMAGE",),
-            },
         }
 
-    def encode(self, clip, prompt_json, vae=None, image1=None, image2=None, image3=None):
+    def encode(self, clip, prompt_json):
+        from .soya_model_memory import model_phase
         payload = read_payload(prompt_json)
         sequential_offload = read_field(payload, "workflow.sequential_offload", False) is True
-        reference = moss_reference(payload)
-        if not reference:
-            from .soya_model_memory import model_phase
-            with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
-                return (clip.encode_from_tokens_scheduled(clip.tokenize(field_value(payload, "moss", "STRING"))),)
-        from .soya_moss_diptych import (
-            DEFAULT_SHIFT,
-            DIPTYCH_HIRES_POS_KEY,
-            DIPTYCH_LATENT_KEY,
-            DIPTYCH_MAIN_NORM_KEY,
-            DIPTYCH_SHIFT_KEY,
-            build_diptych_canvas_and_mask,
-            build_diptych_prompt,
-            is_diptych_reference,
-            prepare_diptych_inputs,
-        )
-        if is_diptych_reference(reference):
-            import node_helpers
-            from .soya_model_memory import model_phase
-            from .soya_moss_edit import encode_moss_edit
-            if vae is None:
-                raise ValueError("MOSS 레퍼런스(diptych) 실행을 위해 VAE 연결이 필요합니다.")
-            pil_images, vl_tensors, plan = prepare_diptych_inputs(payload, reference, asset_bytes)
-            if not pil_images:
-                with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
-                    return (clip.encode_from_tokens_scheduled(clip.tokenize(field_value(payload, "moss", "STRING"))),)
-            canvas_tensor, mask_tensor = build_diptych_canvas_and_mask(pil_images, plan)
-            with model_phase(vae.patcher, sequential_offload, "reference VAE", auto_guard=True):
-                encoded_canvas = vae.encode(canvas_tensor[:, :, :, :3])
-            diptych_latent = {
-                "samples": encoded_canvas,
-                "noise_mask": mask_tensor.unsqueeze(1),
-            }
-            transparent_bg = getattr(vae, "output_channels", 3) == 4
-            prompt = build_diptych_prompt(payload, reference, plan, transparent_bg=transparent_bg)
-            strength = float(reference.get("strength", 1.5))
-            conditioning = encode_moss_edit(
-                clip, prompt, None, vl_tensors,
-                sequential_offload=sequential_offload,
-                image_strength=strength,
-                auto_guard=True,
-            )
-            meta = {
-                DIPTYCH_LATENT_KEY: diptych_latent,
-                DIPTYCH_SHIFT_KEY: float(reference.get("shift", DEFAULT_SHIFT)),
-                DIPTYCH_MAIN_NORM_KEY: plan["main_norm"],
-            }
-            if _moss_hiresfix_enabled(payload):
-                with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
-                    meta[DIPTYCH_HIRES_POS_KEY] = clip.encode_from_tokens_scheduled(
-                        clip.tokenize(field_value(payload, "moss", "STRING"))
-                    )
-            conditioning = node_helpers.conditioning_set_values(conditioning, meta)
-            logging.info(
-                "[MOSS:DIPTYCH] pictures=%d side=%s strip=%dx%d layout=%s fill=%.0f%% total=%dx%d strength=%.2f rgba=%s",
-                len(pil_images), plan["side"], plan["strip_w"], plan["strip_h"],
-                plan["layout"], plan["fill_ratio"] * 100.0, plan["total_w"], plan["total_h"], strength, transparent_bg,
-            )
-            return (conditioning,)
-        import folder_paths
-        lora_name = str(reference.get("lora") or "").strip()
-        if lora_name and lora_name not in folder_paths.get_filename_list("loras"):
-            raise ValueError(f"MOSS CharRef LoRA를 찾을 수 없습니다: {lora_name}")
-        from .soya_moss_edit import encode_moss_edit, reference_latent_shapes
-        pictures = [entry for entry in (reference.get("pictures") or []) if isinstance(entry, dict)]
-        images = [image for image in (image1, image2, image3) if image is not None][:len(pictures)]
-        prompt = _moss_edit_prompt(payload, reference)
-        conditioning = encode_moss_edit(
-            clip, prompt, vae, images,
-            sequential_offload=sequential_offload,
-            auto_guard=True,
-        )
-        logging.info(
-            "[MOSS:CHARREF] prompt_head=%r pictures=%d ref_latents=%s",
-            prompt[:180], len(pictures), reference_latent_shapes(conditioning),
-        )
-        return (conditioning,)
+        with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
+            return (clip.encode_from_tokens_scheduled(clip.tokenize(field_value(payload, "moss", "STRING"))),)
 
 
 class SoyaMossNegativeEncodeV2_mdsoya:
-    """Dual-mode MOSS negative text encode."""
+    """Encode the MOSS negative prompt through the loaded Qwen3.5 CLIP."""
 
     CATEGORY = "Soya/Illustration V2"
     FUNCTION = "encode"
     RETURN_TYPES = ("CONDITIONING",)
-    DESCRIPTION = "Encodes the selected MOSS negative prompt for both modes."
+    DESCRIPTION = "Encodes the selected MOSS negative prompt into CONDITIONING."
 
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {"clip": ("CLIP",), "prompt_json": ("STRING", {"forceInput": True})}}
 
     def encode(self, clip, prompt_json):
-        from .soya_moss_diptych import is_diptych_reference
+        from .soya_model_memory import model_phase
         payload = read_payload(prompt_json)
         sequential_offload = read_field(payload, "workflow.sequential_offload", False) is True
         negative = field_value(payload, "workflow.negative", "STRING")
-        reference = moss_reference(payload)
-        if reference and not is_diptych_reference(reference):
-            from .soya_moss_edit import encode_moss_edit
-            return (encode_moss_edit(clip, negative, None, [], sequential_offload=sequential_offload, auto_guard=True),)
-        from .soya_model_memory import model_phase
         with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
             return (clip.encode_from_tokens_scheduled(clip.tokenize(negative)),)
 
 
 class SoyaMossOptionalLoraV2_mdsoya:
-    """Apply the 4STEP LoRA with the strength configured in the workflow."""
+    """Apply the workflow-configured MOSS LoRA (e.g. 4STEP or RGBA)."""
 
     CATEGORY = "Soya/Illustration V2"
     FUNCTION = "load"
     RETURN_TYPES = ("MODEL",)
-    DESCRIPTION = "Applies a MOSS LoRA with the workflow's configured strength in every mode."
+    DESCRIPTION = "Applies a MOSS LoRA with the workflow's configured strength."
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -926,26 +728,16 @@ class SoyaMossOptionalLoraV2_mdsoya:
     def load(self, model, lora_name, strength, prompt_json):
         import folder_paths
         from .soya_batch_lora_loader import SoyaBatchLoraLoader_mdsoya
-        from .soya_moss_diptych import diptych_optional_lora_strength, is_rgba_lora_name
         from .soya_moss_spatial_lora import _BASE_KEY, _KEY, attach_spatial_lora
-        raw_strength = float(strength)
-        if not raw_strength:
+        strength = float(strength)
+        if not strength:
             self._lora_loader = None
             return (model,)
-        strength = raw_strength
-        if is_rgba_lora_name(lora_name) and isinstance(prompt_json, str) and prompt_json.lstrip().startswith("{"):
-            payload = read_payload(prompt_json)
-            strength = diptych_optional_lora_strength(lora_name, raw_strength, payload)
-            if strength != raw_strength:
-                logging.info(
-                    "[MOSS:DIPTYCH] scaled RGBA LoRA %s strength %.2f -> %.2f",
-                    lora_name, raw_strength, strength,
-                )
         path = folder_paths.get_full_path_or_raise("loras", lora_name)
         if getattr(self, "_lora_loader", None) is None:
             self._lora_loader = SoyaBatchLoraLoader_mdsoya()
         # The spatial node creates a new wrapper for each character/bbox plan.
-        # Cache the fixed 4STEP weights against its stable global-style base,
+        # Cache the fixed workflow LoRA weights against its stable global-style base,
         # then attach this request's regions to the cached weight patcher.
         base = model.get_attachment(_BASE_KEY)
         patched, _, _ = self._lora_loader.load_batch_lora(
@@ -1035,17 +827,16 @@ class SoyaMossSwapTextEncodeV2_mdsoya:
 
 
 def register_illustration_v2(class_mappings, display_mappings):
-    from .soya_moss_edit import SoyaMOSSEditModelPatch_mdsoya
-    class_mappings["SoyaMOSSEditModelPatch_mdsoya"] = SoyaMOSSEditModelPatch_mdsoya
-    display_mappings["SoyaMOSSEditModelPatch_mdsoya"] = "MOSS Edit Model Patch (Soya)"
+    from .soya_snapref_moss import SoyaMossSnapRefV2_mdsoya, hook_memory_release
+    hook_memory_release()
+    class_mappings["SoyaMossSnapRefV2_mdsoya"] = SoyaMossSnapRefV2_mdsoya
+    display_mappings["SoyaMossSnapRefV2_mdsoya"] = "MOSS SnapRef V2 (Soya JSON)"
     from .soya_moss_i2i_reference import SoyaMossI2iReferenceV2_mdsoya
     class_mappings["SoyaMossI2iReferenceV2_mdsoya"] = SoyaMossI2iReferenceV2_mdsoya
     display_mappings["SoyaMossI2iReferenceV2_mdsoya"] = "MOSS i2i Reference V2 (Soya)"
     from .soya_moss_dialogue_repair import SoyaMossDialogueRepairV2_mdsoya
     class_mappings["SoyaMossDialogueRepairV2_mdsoya"] = SoyaMossDialogueRepairV2_mdsoya
     display_mappings["SoyaMossDialogueRepairV2_mdsoya"] = "MOSS Dialogue Repair V2 (Soya)"
-    class_mappings["SoyaMossReferenceImagesV2_mdsoya"] = SoyaMossReferenceImagesV2_mdsoya
-    display_mappings["SoyaMossReferenceImagesV2_mdsoya"] = "MOSS Reference Images V2 (Soya JSON)"
     class_mappings["SoyaMossPromptEncodeV2_mdsoya"] = SoyaMossPromptEncodeV2_mdsoya
     display_mappings["SoyaMossPromptEncodeV2_mdsoya"] = "MOSS Prompt Encode V2 (Soya JSON)"
     class_mappings["SoyaMossSwapTextEncodeV2_mdsoya"] = SoyaMossSwapTextEncodeV2_mdsoya
@@ -1263,10 +1054,6 @@ def register_illustration_v2(class_mappings, display_mappings):
                     bg_i2i = _resolve_bg_i2i(payload, "moss")
                     if bg_i2i is not None:
                         kwargs["_bg_i2i"] = bg_i2i
-                elif spec["name"] == "SoyaScaleByV2_moss_mdsoya":
-                    if kwargs.get("image") is not None:
-                        from .soya_moss_diptych import crop_diptych_image
-                        kwargs["image"] = crop_diptych_image(kwargs["image"], payload, asset_bytes)
                 elif spec["base"] in {"SoyaHiresfixToggle_mdsoya", "SoyaHiresfixSpectrumToggle_mdsoya"} and sampling["key"] == "ANIMA_HIRESFIX":
                     if str(kwargs["enable"]).strip().lower() in {"true", "1", "yes", "on"}:
                         from .soya_face_tracking import TRACKED_REGION_MASKS
@@ -1380,37 +1167,6 @@ def register_illustration_v2(class_mappings, display_mappings):
                             auto_guard=is_moss_node,
                         )
                         kwargs["denoise"] = bg_i2i["denoise"]
-                elif spec["name"] == "SoyaKSamplerV2_moss_mdsoya":
-                    from .soya_moss_diptych import (
-                        DEFAULT_SHIFT,
-                        DIPTYCH_LATENT_KEY,
-                        DIPTYCH_MAIN_NORM_KEY,
-                        DIPTYCH_SHIFT_KEY,
-                        apply_diptych_model_options,
-                        extract_diptych_meta,
-                        strip_diptych_conditioning,
-                    )
-                    dmeta = extract_diptych_meta(kwargs.get("positive"))
-                    if DIPTYCH_LATENT_KEY in dmeta:
-                        kwargs["latent_image"] = dmeta[DIPTYCH_LATENT_KEY]
-                        kwargs["model"] = apply_diptych_model_options(
-                            kwargs["model"],
-                            shift=dmeta.get(DIPTYCH_SHIFT_KEY, DEFAULT_SHIFT),
-                            main_norm=dmeta.get(DIPTYCH_MAIN_NORM_KEY),
-                        )
-                    if dmeta:
-                        kwargs["positive"] = strip_diptych_conditioning(kwargs["positive"])
-                if spec["name"] == "SoyaHiresfixToggleV2_moss_mdsoya":
-                    from .soya_moss_diptych import (
-                        DIPTYCH_HIRES_POS_KEY,
-                        extract_diptych_meta,
-                        strip_diptych_conditioning,
-                    )
-                    dmeta = extract_diptych_meta(kwargs.get("positive"))
-                    if DIPTYCH_HIRES_POS_KEY in dmeta:
-                        kwargs["positive"] = dmeta[DIPTYCH_HIRES_POS_KEY]
-                    elif dmeta:
-                        kwargs["positive"] = strip_diptych_conditioning(kwargs["positive"])
                 regions = kwargs.pop("_hires_regions", None)
                 if regions is not None:
                     from .soya_illustration_stages import prepare_hires_model

@@ -1,0 +1,18 @@
+SnapRef Moss integration in comfyui-soya-custom-nodes
+
+Adapted from:
+  0ppxnhximxr/SnapRef-Moss-PRE1 (comfyui/ComfyUI-SnapRef-Moss)
+  URL: https://huggingface.co/0ppxnhximxr/SnapRef-Moss-PRE1
+  Revision: dee4f74a2f300c9e76d1fd15bc80afc63bd61bad
+  License: Apache License 2.0 (see SnapRef-Moss-LICENSE.txt)
+
+Background matting model:
+  skytnt/anime-seg (isnetis.onnx)
+  URL: https://huggingface.co/skytnt/anime-seg
+  License: Apache License 2.0
+
+SOYA modifications:
+  - Embedded Base64 reference image loading from MOSS V2 JSON transport.
+  - Per-character multi-reference grouping and MOSS BBox regional attention routing
+    for multi-character scenes and multi-panel manga layouts.
+  - Integration with SOYA model memory phases and ComfyUI model/LoRA paths.

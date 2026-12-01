@@ -112,6 +112,17 @@ def _unloaded_bytes(patchers, device):
     )
 
 
+def _release_aux_gpu_caches(phase):
+    """Release non-ModelPatcher GPU caches (such as SnapRef Moss K/V) outside DiT phases."""
+    if phase == "DiT":
+        return
+    try:
+        from . import soya_snapref_moss
+        soya_snapref_moss.release_cache()
+    except Exception:
+        pass
+
+
 def _offload_models(models, device, phase, *, aimdo_enabled=True, memory_to_free=None):
     import torch
     import comfy.model_management as model_management
@@ -274,6 +285,8 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
     previous_headroom = None
     headroom_changed = False
     try:
+        if enabled or pressure:
+            _release_aux_gpu_caches(phase)
         if should_offload:
             _offload_models(
                 inactive, device, phase,
@@ -328,6 +341,7 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
                         min_post_free / (1024 ** 2),
                     )
             if should_release:
+                _release_aux_gpu_caches(phase + " complete")
                 active_loaded = [patcher for patcher in model_management.loaded_models()
                                  if patcher is not None and patcher.load_device == device
                                  and patcher.clone_base_uuid in active_ids]
