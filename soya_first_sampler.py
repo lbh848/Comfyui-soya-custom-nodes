@@ -941,12 +941,7 @@ class SoyaFirstSampler_mdsoya:
                             samples.shape[-2] * runtime.tracker.scale)
                     # Tracking uses the padded first-pass canvas. Crop, rather
                     # than rescale, before normalizing to the returned image.
-                    for index, box in sorted(runtime.tracker.faces.items()):
-                        bbox = [max(0.0, min(1.0, float(value) / size[axis % 2]))
-                                for axis, value in enumerate(box)]
-                        if bbox[0] >= bbox[2] or bbox[1] >= bbox[3]:
-                            print(f"[FACE_TRACK] Face outside returned canvas: index={index}, box={box}, size={size}")
-                            continue
+                    for index, bbox in runtime.tracker.face_bboxes(size).items():
                         face_positions.append({"name": payload["char_name_list"][index], "bbox": bbox})
                     if unique_id is not None:
                         reference = runtime.tracker.export(runtime.tracker.render_masks(size))

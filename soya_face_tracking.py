@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 
 from .soya_spatial_face_context import expand_face_box
@@ -49,30 +50,40 @@ def _detect(image):
 
 
 def associate(boxes, regions, previous, width, height):
-    """Minimize source-mask distance first; use temporal overlap only to break ties."""
+    """Minimize source-mask distance first; use temporal overlap only to break ties.
+
+    Returns normalized [x0, y0, x1, y1] boxes in canvas coordinates so tracking
+    stays aligned across multi-resolution (e.g. SPD) sampling stages.
+    """
     count = min(len(boxes), len(regions))
     if not count:
         print("[FACE_TRACK] No detected face; retaining preceding geometry")
         return {}
 
+    normalized_boxes = [
+        [float(box[0]) / width, float(box[1]) / height,
+         float(box[2]) / width, float(box[3]) / height]
+        for box in boxes
+    ]
+
     def cost(box, subject):
-        x, y = (box[0] + box[2]) / (2 * width), (box[1] + box[3]) / (2 * height)
+        x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
         rx, ry, rw, rh = regions[subject]
         geometric = (max(rx - x, 0, x - rx - rw) / rw
                      + max(ry - y, 0, y - ry - rh) / rh)
         if subject not in previous:
-            return geometric, 1
+            return geometric, 1.0
         a, b = box, previous[subject]
-        intersection = (max(0, min(a[2], b[2]) - max(a[0], b[0]))
-                        * max(0, min(a[3], b[3]) - max(a[1], b[1])))
+        intersection = (max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+                        * max(0.0, min(a[3], b[3]) - max(a[1], b[1])))
         union = ((a[2] - a[0]) * (a[3] - a[1])
                  + (b[2] - b[0]) * (b[3] - b[1]) - intersection)
-        return geometric, 1 - intersection / max(union, 1)
+        return geometric, 1.0 - intersection / max(union, 1e-12)
 
     candidates = (
-        ([cost(boxes[b], s) for b, s in zip(chosen, subjects)],
-         {s: boxes[b] for b, s in zip(chosen, subjects)})
-        for chosen in itertools.combinations(range(len(boxes)), count)
+        ([cost(normalized_boxes[b], s) for b, s in zip(chosen, subjects)],
+         {s: normalized_boxes[b] for b, s in zip(chosen, subjects)})
+        for chosen in itertools.combinations(range(len(normalized_boxes)), count)
         for subjects in itertools.permutations(range(len(regions)), count)
     )
     return min(candidates, key=lambda item: (
@@ -113,6 +124,8 @@ class FaceTracker:
         self.cache_key = None
         self.cached = None
         self.last_weights = None
+        self.last_size = None
+        self.last_cell = None
         self.width = self.height = None
         self.disabled = False
 
@@ -140,7 +153,7 @@ class FaceTracker:
                 self.faces.update(assigned)
                 self.epoch += 1
                 self.clear_device_cache()
-            row = {"step": step, "boxes": boxes, "assigned": assigned,
+            row = {"step": step, "size": (self.width, self.height), "boxes": boxes, "assigned": assigned,
                    "seconds": time.perf_counter() - started}
             self.records.append(row)
             print(f"[FACE_TRACK] {row}")
@@ -152,9 +165,11 @@ class FaceTracker:
     def layout(self, original, lengths, shape, dit, device, dtype, build_bias):
         if shape[0] != 1 or not self.faces:
             return None
+        current_height = shape[-2] * self.scale
+        current_width = shape[-1] * self.scale
         height = math.ceil(shape[-2] / dit.patch_spatial)
         width = math.ceil(shape[-1] / dit.patch_spatial)
-        key = (self.epoch, height, width, tuple(lengths), device, dtype)
+        key = (self.epoch, shape[-2], shape[-1], height, width, tuple(lengths), device, dtype)
         if key == self.cache_key:
             return self.cached
         weights = original.clone()
@@ -166,21 +181,25 @@ class FaceTracker:
         scores = torch.full(coverage.shape, float("inf"), device=device, dtype=torch.float32)
         face_scores = torch.full_like(scores, float("inf"))
         centerlines = {}
-        for subject, box in sorted(self.faces.items()):
-            x0, y0, x1, y1 = box
+        for subject, norm_box in sorted(self.faces.items()):
+            x0 = norm_box[0] * current_width
+            y0 = norm_box[1] * current_height
+            x1 = norm_box[2] * current_width
+            y1 = norm_box[3] * current_height
+            box = (x0, y0, x1, y1)
             crop_left, crop_top, crop_right, crop_bottom = expand_face_box(
-                box, self.width, self.height, crop_top=2.5, crop_bottom=1.0,
+                box, current_width, current_height, crop_top=2.5, crop_bottom=1.0,
             )
             rx, ry, rw, rh = self.regions[subject]
-            left = max(0, math.floor(min(rx * self.width, crop_left) / cell))
-            right = min(width, math.ceil(max((rx + rw) * self.width, crop_right) / cell))
-            top = max(0, math.floor(min(ry * self.height, crop_top) / cell))
-            bottom = min(height, math.ceil(max((ry + rh) * self.height, crop_bottom) / cell))
+            left = max(0, math.floor(min(rx * current_width, crop_left) / cell))
+            right = min(width, math.ceil(max((rx + rw) * current_width, crop_right) / cell))
+            top = max(0, math.floor(min(ry * current_height, crop_top) / cell))
+            bottom = min(height, math.ceil(max((ry + rh) * current_height, crop_bottom) / cell))
             coverage[subject].view(height, width)[top:bottom, left:right] = True
 
             # Distances use image pixels, including the actual padded token grid.
             fx, fy = (x0 + x1) / 2, (y0 + y1) / 2
-            bx, by = (rx + rw / 2) * self.width, (ry + rh / 2) * self.height
+            bx, by = (rx + rw / 2) * current_width, (ry + rh / 2) * current_height
             vx, vy = bx - fx, by - fy
             projection = (((px - fx) * vx + (py - fy) * vy) / max(vx * vx + vy * vy, 1)).clamp(0, 1)
             distance = (px - fx - projection * vx) ** 2 + (py - fy - projection * vy) ** 2
@@ -214,18 +233,52 @@ class FaceTracker:
         bias = build_bias(weights > 1e-6, lengths, "uncovered_only", device, dtype)
         self.cache_key, self.cached = key, (weights, bias)
         self.last_weights = weights.detach().float().cpu().numpy().reshape(-1, height, width)
-        print(f"[FACE_TRACK_MASK] epoch={self.epoch}, centerlines={centerlines}, changed_tokens={changed}")
+        self.last_size = (current_width, current_height)
+        self.last_cell = cell
+        print(f"[FACE_TRACK_MASK] epoch={self.epoch}, size={self.last_size}, centerlines={centerlines}, changed_tokens={changed}")
         return self.cached
+
+    def face_bboxes(self, size):
+        """Project tracked normalized faces onto the returned (cropped) canvas."""
+        width, height = size
+        canvas = self.last_size
+        if canvas is None or canvas[0] < width or canvas[1] < height:
+            if (self.width is not None and self.height is not None
+                    and self.width >= width and self.height >= height):
+                canvas = (self.width, self.height)
+            else:
+                canvas = (width, height)
+        scale = (canvas[0] / width, canvas[1] / height)
+        result = {}
+        for index, box in sorted(self.faces.items()):
+            bbox = [max(0.0, min(1.0, float(value) * scale[axis % 2]))
+                    for axis, value in enumerate(box)]
+            if bbox[0] >= bbox[2] or bbox[1] >= bbox[3]:
+                print(f"[FACE_TRACK] Face outside returned canvas: index={index}, box={box}, size={size}")
+                continue
+            result[index] = bbox
+        return result
 
     def render_masks(self, size):
         if self.last_weights is None:
             return ()
         # Expand the actual patch cells, then crop padding added by the sampler.
         weights = self.last_weights[1:]
-        cell_w = math.ceil(self.width / weights.shape[-1])
-        cell_h = math.ceil(self.height / weights.shape[-2])
-        pixels = weights.repeat(cell_h, axis=-2).repeat(cell_w, axis=-1)
         width, height = size
+        if self.last_cell is not None:
+            cell_w = cell_h = self.last_cell
+        else:
+            ref_w, ref_h = self.last_size if self.last_size is not None else (self.width, self.height)
+            cell_w = math.ceil(ref_w / weights.shape[-1])
+            cell_h = math.ceil(ref_h / weights.shape[-2])
+        pixels = weights.repeat(cell_h, axis=-2).repeat(cell_w, axis=-1)
+        if pixels.shape[-1] < width or pixels.shape[-2] < height:
+            resized = F.interpolate(
+                torch.from_numpy(weights).unsqueeze(1),
+                size=(height, width),
+                mode="nearest-exact",
+            ).squeeze(1)
+            return resized.split(1)
         return torch.from_numpy(pixels[:, :height, :width]).split(1)
 
     def export(self, masks):
