@@ -1050,10 +1050,25 @@ def register_illustration_v2(class_mappings, display_mappings):
                     bg_i2i = _resolve_bg_i2i(payload, "anima")
                     if bg_i2i is not None:
                         kwargs["_bg_i2i"] = bg_i2i
-                elif spec["name"] == "SoyaKSamplerV2_moss_mdsoya":
-                    bg_i2i = _resolve_bg_i2i(payload, "moss")
-                    if bg_i2i is not None:
-                        kwargs["_bg_i2i"] = bg_i2i
+                    from .soya_nag import NAG_KEY, resolve_nag_config
+                    nag_config = resolve_nag_config(read_field(payload, NAG_KEY), "anima")
+                    if nag_config is not None:
+                        kwargs["_nag_config"] = nag_config
+                elif spec["name"] in {"SoyaKSamplerV2_moss_mdsoya", "SoyaKSamplerV2_720e4d13_mdsoya"}:
+                    if spec["name"] == "SoyaKSamplerV2_moss_mdsoya":
+                        bg_i2i = _resolve_bg_i2i(payload, "moss")
+                        if bg_i2i is not None:
+                            kwargs["_bg_i2i"] = bg_i2i
+                    from .soya_nag import NAG_KEY, resolve_nag_config
+                    nag_config = resolve_nag_config(read_field(payload, NAG_KEY), "moss")
+                    if nag_config is not None:
+                        kwargs["_nag_config"] = nag_config
+                elif spec["name"] == "SoyaHiresfixToggleV2_moss_mdsoya":
+                    if not moss_hiresfix_bypass and str(kwargs.get("enable", "")).strip().lower() in {"true", "1", "yes", "on"}:
+                        from .soya_nag import NAG_KEY, resolve_nag_config
+                        nag_config = resolve_nag_config(read_field(payload, NAG_KEY), "moss")
+                        if nag_config is not None:
+                            kwargs["_nag_config"] = nag_config
                 elif spec["base"] in {"SoyaHiresfixToggle_mdsoya", "SoyaHiresfixSpectrumToggle_mdsoya"} and sampling["key"] == "ANIMA_HIRESFIX":
                     if str(kwargs["enable"]).strip().lower() in {"true", "1", "yes", "on"}:
                         from .soya_face_tracking import TRACKED_REGION_MASKS
@@ -1070,6 +1085,10 @@ def register_illustration_v2(class_mappings, display_mappings):
                             "style_images": stage_style_reference_images(payload, "hires"),
                             "style_settings": style_reference_settings(payload),
                         }
+                        from .soya_nag import NAG_KEY, resolve_nag_config
+                        nag_config = resolve_nag_config(read_field(payload, NAG_KEY), "anima")
+                        if nag_config is not None:
+                            kwargs["_nag_config"] = nag_config
                 elif spec["base"] in {"SoyaCharLoraFaceDetailer_mdsoya", "SoyaCharLoraEyeDetailer_mdsoya"}:
                     if kwargs.get("base_model", "").strip() == "anima" and str(kwargs["enable"]).strip().lower() in {"true", "1", "yes"}:
                         stage = "face" if spec["base"] == "SoyaCharLoraFaceDetailer_mdsoya" else "eye"
@@ -1172,6 +1191,21 @@ def register_illustration_v2(class_mappings, display_mappings):
                     from .soya_illustration_stages import prepare_hires_model
                     kwargs["model"] = prepare_hires_model(kwargs["model"], kwargs.get("clip"), kwargs["vae"],
                                                           kwargs["positive"], kwargs["image"], **regions)
+                if spec["base"] != "SoyaFirstSampler_mdsoya":
+                    nag_config = kwargs.pop("_nag_config", None)
+                    if isinstance(nag_config, dict) and nag_config.get("enabled"):
+                        from .soya_nag import patch_anima_nag, patch_moss_nag
+                        patch_fn = (
+                            patch_moss_nag
+                            if is_moss_node or spec["name"] == "SoyaKSamplerV2_720e4d13_mdsoya"
+                            else patch_anima_nag
+                        )
+                        kwargs["model"] = patch_fn(
+                            kwargs["model"], kwargs["negative"],
+                            scale=nag_config["scale"],
+                            alpha=nag_config["alpha"],
+                            tau=nag_config["tau"],
+                        )
                 if spec["base"] == "SoyaHiresfixToggle_mdsoya":
                     kwargs.pop("clip", None)
                 hand = kwargs.pop("_hand_references", None)

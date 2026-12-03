@@ -100,6 +100,7 @@ class _SpatialRuntime:
         self.latent_format = latent_format
         self.tracker = None
         self.snapref = snapref
+        self.skip_text_hooks = False
 
     def clear(self):
         self.prepared.clear()
@@ -152,6 +153,8 @@ class _SpatialRuntime:
     def layer_hook(self, entries, weights, lengths, module, args, kwargs, output):
         x = args[0] if args else kwargs["input"]
         for slot, role, strength, source in entries:
+            if self.skip_text_hooks and role == "text":
+                continue
             adapter = _device_adapter(source, strength, x.device, x.dtype, self.adapters)
             output = _route_residual(x, output, adapter, role, slot, weights, lengths)
         return output

@@ -754,6 +754,7 @@ class SoyaFirstSampler_mdsoya:
         _embedded_style_references=None,
         _style_reference_settings=None,
         _sequential_offload=False,
+        _nag_config=None,
     ):
         try:
             if str(SNAPREF or "").strip():
@@ -843,6 +844,14 @@ class SoyaFirstSampler_mdsoya:
                     size = latent_image["samples"].shape[-2:]
                     sampling_model = apply_spatial_loras(global_model, [], [torch.ones(1, *size)],
                                                          [positive], positive, snapref=snapref)
+                if isinstance(_nag_config, dict) and _nag_config.get("enabled"):
+                    from .soya_nag import patch_anima_nag
+                    sampling_model = patch_anima_nag(
+                        sampling_model, negative,
+                        scale=_nag_config["scale"],
+                        alpha=_nag_config["alpha"],
+                        tau=_nag_config["tau"],
+                    )
                 print(
                     "[1st sampler] MULTI_CHAR=false · 캐릭터 LoRA 전역 적용 후 "
                     f"{sampler_mode} 실행: loras={len(lora_entries)}"
@@ -941,6 +950,14 @@ class SoyaFirstSampler_mdsoya:
                 **({"face_tracking": True} if face_tracking else {}),
                 **({"snapref": snapref} if snapref is not None else {}),
             )
+            if isinstance(_nag_config, dict) and _nag_config.get("enabled"):
+                from .soya_nag import patch_anima_nag
+                regional_model = patch_anima_nag(
+                    regional_model, negative,
+                    scale=_nag_config["scale"],
+                    alpha=_nag_config["alpha"],
+                    tau=_nag_config["tau"],
+                )
             print(
                 "[1st sampler] MULTI_CHAR=true · 공간 LoRA residual + 공유 모델 계산 "
                 f"+ {sampler_mode} 실행: "
