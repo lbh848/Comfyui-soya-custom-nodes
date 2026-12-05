@@ -18,8 +18,12 @@ from collections import OrderedDict
 import json
 import logging
 import math
+from pathlib import Path
 from typing import Optional, Sequence
+import uuid
 
+import numpy as np
+from PIL import Image
 import torch
 import torch.nn.functional as F
 
@@ -592,6 +596,52 @@ def model_needs_moss_attention_routing(model) -> bool:
     return False
 
 
+def export_attention_mask_preview(exported_masks: Optional[dict], *, max_side: int = 512) -> Optional[dict]:
+    """Export converged ``(C, H, W)`` attention silhouette weights as a ComfyUI temp RGB PNG.
+
+    Uses the same ``soya_dynamic_masks`` temp subfolder and R/G/B channel mapping
+    as ``soya_face_tracking.FaceTracker.export`` so the server's ``FACE · 최종 마스크``
+    and workflow preview consumers display it directly.
+    """
+    if not isinstance(exported_masks, dict):
+        return None
+    weights = exported_masks.get("weights_chw")
+    if not torch.is_tensor(weights) or weights.ndim != 3 or weights.shape[0] == 0:
+        return None
+    if weights.shape[1] <= 0 or weights.shape[2] <= 0 or float(weights.max()) <= 0.0:
+        return None
+    import folder_paths
+
+    try:
+        src = weights[:3].detach().to(device="cpu", dtype=torch.float32)
+        lat_h, lat_w = int(src.shape[-2]), int(src.shape[-1])
+        scale = min(4.0, float(max_side) / float(max(lat_h, lat_w)))
+        out_h = max(lat_h, int(round(lat_h * scale)))
+        out_w = max(lat_w, int(round(lat_w * scale)))
+        if (out_h, out_w) != (lat_h, lat_w):
+            resized = F.interpolate(
+                src.unsqueeze(0),
+                size=(out_h, out_w),
+                mode="bilinear",
+                align_corners=False,
+            ).squeeze(0).clamp(0.0, 1.0)
+        else:
+            resized = src.clamp(0.0, 1.0)
+        arr = resized.numpy()
+        rgb = np.zeros((out_h, out_w, 3), dtype=np.uint8)
+        for index in range(min(3, arr.shape[0])):
+            rgb[:, :, index] = np.clip(arr[index] * 255.0, 0.0, 255.0).astype(np.uint8)
+        subfolder = "soya_dynamic_masks"
+        directory = Path(folder_paths.get_temp_directory()) / subfolder
+        directory.mkdir(parents=True, exist_ok=True)
+        filename = f"mask_{uuid.uuid4().hex}.png"
+        Image.fromarray(rgb).save(directory / filename, format="PNG", optimize=True)
+        return {"filename": filename, "subfolder": subfolder, "type": "temp"}
+    except Exception as exc:
+        log.warning("[MOSS:ATTN] Mask preview export failed: %s", exc)
+        return None
+
+
 def patch_moss_attention_router(
     model,
     token_info: Optional[dict],
@@ -599,6 +649,7 @@ def patch_moss_attention_router(
     steps: int = 5,
     cached_masks: Optional[dict] = None,
     source_model=None,
+    mask_sink: Optional[dict] = None,
 ):
     """Attach a shared 1-Pass MOSS attention router outermost on ``model``."""
     router = MossAttentionRouter(token_info, steps=steps, cached_masks=cached_masks)
@@ -628,8 +679,11 @@ def patch_moss_attention_router(
             return executor(*args, **kwargs)
         finally:
             exported = router.export_cached_masks()
-            if exported is not None and hasattr(target_cache_host, "set_attachments"):
-                target_cache_host.set_attachments(MOSS_ATTN_MASKS_ATTACHMENT, exported)
+            if exported is not None:
+                if hasattr(target_cache_host, "set_attachments"):
+                    target_cache_host.set_attachments(MOSS_ATTN_MASKS_ATTACHMENT, exported)
+                if isinstance(mask_sink, dict):
+                    mask_sink["exported"] = exported
             log.info(
                 "[MOSS:ATTN] finished: mode=%s chars=%s steps_probed=%d layers_sampled=%d",
                 "cached-hires" if router.cached_masks is not None else f"1pass(switch={router.switch_step})",

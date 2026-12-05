@@ -1215,7 +1215,9 @@ def register_illustration_v2(class_mappings, display_mappings):
                     from .soya_illustration_stages import prepare_hires_model
                     kwargs["model"] = prepare_hires_model(kwargs["model"], kwargs.get("clip"), kwargs["vae"],
                                                           kwargs["positive"], kwargs["image"], **regions)
-                if spec["name"] in {"SoyaKSamplerV2_moss_mdsoya", "SoyaKSamplerV2_720e4d13_mdsoya", "SoyaHiresfixToggleV2_moss_mdsoya"}:
+                moss_mask_sink = None
+                is_first_moss_sampler = spec["name"] in {"SoyaKSamplerV2_moss_mdsoya", "SoyaKSamplerV2_720e4d13_mdsoya"}
+                if is_first_moss_sampler or spec["name"] == "SoyaHiresfixToggleV2_moss_mdsoya":
                     moss_sampler_active = (
                         spec["name"] != "SoyaHiresfixToggleV2_moss_mdsoya"
                         or str(kwargs.get("enable", "")).strip().lower() in {"true", "1", "yes", "on"}
@@ -1227,17 +1229,19 @@ def register_illustration_v2(class_mappings, display_mappings):
                             model_needs_moss_attention_routing,
                             patch_moss_attention_router,
                         )
-                        if model_needs_moss_attention_routing(kwargs.get("model")):
-                            positive = kwargs.get("positive")
-                            token_info = None
-                            if (
-                                isinstance(positive, (list, tuple))
-                                and positive
-                                and isinstance(positive[0], (list, tuple))
-                                and len(positive[0]) >= 2
-                                and isinstance(positive[0][1], dict)
-                            ):
-                                token_info = positive[0][1].get(MOSS_CHAR_TOKENS_META_KEY)
+                        positive = kwargs.get("positive")
+                        token_info = None
+                        if (
+                            isinstance(positive, (list, tuple))
+                            and positive
+                            and isinstance(positive[0], (list, tuple))
+                            and len(positive[0]) >= 2
+                            and isinstance(positive[0][1], dict)
+                        ):
+                            token_info = positive[0][1].get(MOSS_CHAR_TOKENS_META_KEY)
+                        needs_routing = model_needs_moss_attention_routing(kwargs.get("model"))
+                        should_probe_for_preview = is_first_moss_sampler and token_info is not None
+                        if needs_routing or should_probe_for_preview:
                             cached_masks = None
                             if (
                                 spec["name"] == "SoyaHiresfixToggleV2_moss_mdsoya"
@@ -1246,12 +1250,15 @@ def register_illustration_v2(class_mappings, display_mappings):
                             ):
                                 cached_masks = raw_input_model.get_attachment(MOSS_ATTN_MASKS_ATTACHMENT)
                             if cached_masks is not None or token_info is not None:
+                                if is_first_moss_sampler:
+                                    moss_mask_sink = {}
                                 kwargs["model"] = patch_moss_attention_router(
                                     kwargs["model"],
                                     token_info,
                                     steps=int(kwargs.get("steps") or 5),
                                     cached_masks=cached_masks,
                                     source_model=raw_input_model if cached_masks is None else None,
+                                    mask_sink=moss_mask_sink,
                                 )
                 if spec["base"] != "SoyaFirstSampler_mdsoya":
                     nag_config = kwargs.pop("_nag_config", None)
@@ -1311,7 +1318,22 @@ def register_illustration_v2(class_mappings, display_mappings):
                 if reuse_outputs:
                     return reuse_resolved_output(
                         self, kwargs, execute_implementation, spec["name"])
-                return execute_implementation()
+                result = execute_implementation()
+                if is_first_moss_sampler and isinstance(moss_mask_sink, dict) and moss_mask_sink.get("exported") is not None:
+                    from .soya_moss_attention_routing import export_attention_mask_preview
+                    exported_masks = moss_mask_sink["exported"]
+                    reference = export_attention_mask_preview(exported_masks)
+                    if reference is not None:
+                        mask_ui = {
+                            "soya_dynamic_mask": [reference],
+                            "soya_moss_mask_chars": list(exported_masks.get("char_names") or []),
+                        }
+                        if isinstance(result, dict):
+                            merged_ui = dict(result.get("ui") or {})
+                            merged_ui.update(mask_ui)
+                            return {**result, "ui": merged_ui}
+                        return {"ui": mask_ui, "result": result}
+                return result
 
         if model and model.get("fallback_widget"):
             # The graph widget may name a different file than the prompt. Check
