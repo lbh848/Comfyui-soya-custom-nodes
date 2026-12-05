@@ -20,6 +20,7 @@ import logging
 import math
 from pathlib import Path
 from typing import Optional, Sequence
+import time
 import uuid
 
 import numpy as np
@@ -370,6 +371,346 @@ def schedule_for_steps(steps: int, *, has_cached_masks: bool = False) -> tuple[i
     return switch, min(steps, switch + 4)
 
 
+def face_observation_steps(total_steps: int, *, switch_step: int = 1) -> set[int]:
+    """Choose step indices whose end-of-step ``x0`` preview updates face mask expansion."""
+    steps = max(0, int(total_steps or 0))
+    if steps <= 0:
+        return set()
+    if steps <= 3:
+        return set(range(steps))
+    if steps <= 6:
+        return {0, 1, 2}
+    early = max(0, min(steps - 2, int(switch_step) - 1))
+    mid = min(steps - 2, max(1, int(round(steps * 0.25))))
+    late = min(steps - 2, max(2, int(round(steps * 0.50))))
+    return {early, mid, late}
+
+
+def _build_latent_previewer(latent_format):
+    """Build a CPU-safe linear ``Latent2RGBPreviewer`` when supported by ``latent_format``."""
+    if latent_format is None:
+        return None
+    factors = getattr(latent_format, "latent_rgb_factors", None)
+    if factors is None:
+        return None
+    from latent_preview import Latent2RGBPreviewer
+    return Latent2RGBPreviewer(
+        factors,
+        getattr(latent_format, "latent_rgb_factors_bias", None),
+        getattr(latent_format, "latent_rgb_factors_reshape", None),
+    )
+
+
+def _decode_x0_preview(x0: torch.Tensor, previewer, *, min_long_side: int = 512) -> Optional[Image.Image]:
+    """Decode ``x0`` to a PIL RGB preview on CPU with zero GPU memory allocation."""
+    if previewer is None or x0 is None:
+        return None
+    if getattr(x0, "is_nested", False):
+        tensors = getattr(x0, "tensors", None)
+        if not tensors:
+            return None
+        x0 = tensors[0]
+    if not torch.is_tensor(x0) or x0.ndim not in (4, 5) or x0.shape[0] < 1:
+        return None
+    with torch.no_grad():
+        x0_cpu = x0[:1].detach().to(device="cpu", dtype=torch.float32)
+        image = previewer.decode_latent_to_preview(x0_cpu)
+    if not isinstance(image, Image.Image):
+        return None
+    image = image.convert("RGB")
+    long_side = max(image.width, image.height)
+    if long_side > 0 and long_side < min_long_side:
+        scale = float(min_long_side) / float(long_side)
+        image = image.resize(
+            (max(1, int(round(image.width * scale))), max(1, int(round(image.height * scale)))),
+            Image.Resampling.BILINEAR,
+        )
+    return image
+
+
+def _dedupe_face_boxes(norm_boxes: Sequence[Sequence[float]], *, iou_threshold: float = 0.5) -> list[list[float]]:
+    """Suppress duplicate high-IoU boxes while preserving detector confidence order."""
+    kept: list[list[float]] = []
+    for raw in norm_boxes:
+        if not isinstance(raw, (list, tuple)) or len(raw) < 4:
+            continue
+        x0 = max(0.0, min(1.0, float(raw[0])))
+        y0 = max(0.0, min(1.0, float(raw[1])))
+        x1 = max(0.0, min(1.0, float(raw[2])))
+        y1 = max(0.0, min(1.0, float(raw[3])))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        area = (x1 - x0) * (y1 - y0)
+        duplicate = False
+        for prev in kept:
+            ix0 = max(x0, prev[0])
+            iy0 = max(y0, prev[1])
+            ix1 = min(x1, prev[2])
+            iy1 = min(y1, prev[3])
+            if ix1 > ix0 and iy1 > iy0:
+                inter = (ix1 - ix0) * (iy1 - iy0)
+                prev_area = (prev[2] - prev[0]) * (prev[3] - prev[1])
+                union = area + prev_area - inter
+                if union > 0.0 and (inter / union) >= iou_threshold:
+                    duplicate = True
+                    break
+        if not duplicate:
+            kept.append([x0, y0, x1, y1])
+    return kept
+
+
+def _voronoi_face_owner(norm_boxes: Sequence[Sequence[float]], height: int, width: int) -> Optional[np.ndarray]:
+    """Return ``(height, width)`` index of the nearest detected face using isotropic canvas distance."""
+    if not norm_boxes or height <= 0 or width <= 0:
+        return None
+    centers = np.asarray(
+        [[((float(b[0]) + float(b[2])) * 0.5) * width, ((float(b[1]) + float(b[3])) * 0.5) * height]
+         for b in norm_boxes],
+        dtype=np.float32,
+    )  # (N, 2)
+    gx = (np.arange(width, dtype=np.float32) + 0.5)[None, :, None]    # (1, W, 1)
+    gy = (np.arange(height, dtype=np.float32) + 0.5)[:, None, None]   # (H, 1, 1)
+    cx = centers[:, 0][None, None, :]                                  # (1, 1, N)
+    cy = centers[:, 1][None, None, :]                                  # (1, 1, N)
+    dist2 = (gx - cx) ** 2 + (gy - cy) ** 2
+    return np.argmin(dist2, axis=2)
+
+
+def _top2_scores(scores: np.ndarray) -> tuple[int, float, float]:
+    """Return ``(best_idx, best_val, second_val)`` for a 1D non-negative score vector."""
+    if scores.size == 0:
+        return -1, 0.0, 0.0
+    if scores.size == 1:
+        return 0, float(scores[0]), 0.0
+    order = np.argsort(scores)
+    best_idx = int(order[-1])
+    second_idx = int(order[-2])
+    return best_idx, float(scores[best_idx]), float(scores[second_idx])
+
+
+def match_faces_to_attention_weights(
+    base_weights_chw: torch.Tensor,
+    norm_boxes: Sequence[Sequence[float]],
+    *,
+    strong_face_min: float = 0.55,
+    strong_face_ratio: float = 1.8,
+    torso_min: float = 0.15,
+    torso_ratio: float = 1.6,
+    head_fallback_min: float = 0.28,
+    head_fallback_ratio: float = 1.8,
+) -> list[tuple[int, list[float], str]]:
+    """Assign each detected face box to its owning character channel from silhouette weights.
+
+    Supports multi-panel manga (multiple faces per character) and rescues torso-only
+    silhouettes by inspecting the Voronoi-clipped neck/shoulder region below the chin
+    whenever the face core itself is dim or affected by an adjacent character's halo.
+    """
+    if (
+        not torch.is_tensor(base_weights_chw)
+        or base_weights_chw.ndim != 3
+        or base_weights_chw.shape[0] == 0
+        or base_weights_chw.shape[1] == 0
+        or base_weights_chw.shape[2] == 0
+        or not norm_boxes
+    ):
+        return []
+
+    weights_np = base_weights_chw.detach().to(device="cpu", dtype=torch.float32).numpy()
+    num_chars, height, width = weights_np.shape
+
+    clean_boxes = _dedupe_face_boxes(norm_boxes)
+    if not clean_boxes:
+        return []
+
+    owner_grid = _voronoi_face_owner(clean_boxes, height, width)
+
+    def _region_stats(bx0: float, by0: float, bx1: float, by1: float, face_idx: int) -> tuple[np.ndarray, np.ndarray]:
+        cx = (bx0 + bx1) * 0.5
+        cy = (by0 + by1) * 0.5
+        ix0 = max(0, min(width - 1, int(math.floor(bx0 * width))))
+        ix1 = max(ix0 + 1, min(width, int(math.ceil(bx1 * width))))
+        iy0 = max(0, min(height - 1, int(math.floor(by0 * height))))
+        iy1 = max(iy0 + 1, min(height, int(math.ceil(by1 * height))))
+        if ix1 <= ix0:
+            ix0 = max(0, min(width - 1, int(cx * width)))
+            ix1 = ix0 + 1
+        if iy1 <= iy0:
+            iy0 = max(0, min(height - 1, int(cy * height)))
+            iy1 = iy0 + 1
+        sub = weights_np[:, iy0:iy1, ix0:ix1]  # (C, sh, sw)
+        if owner_grid is not None:
+            keep = owner_grid[iy0:iy1, ix0:ix1] == face_idx
+            if bool(keep.any()):
+                vals = sub[:, keep]  # (C, K)
+                return vals.mean(axis=1), np.percentile(vals, 90, axis=1)
+        flat = sub.reshape(num_chars, -1)
+        if flat.shape[1] == 0:
+            zeros = np.zeros((num_chars,), dtype=np.float32)
+            return zeros, zeros
+        return flat.mean(axis=1), np.percentile(flat, 90, axis=1)
+
+    matched: list[tuple[int, list[float], str]] = []
+    for face_idx, box in enumerate(clean_boxes):
+        x0, y0, x1, y1 = box
+        fw = x1 - x0
+        fh = y1 - y0
+
+        face_means, _ = _region_stats(
+            x0 + 0.15 * fw, y0 + 0.15 * fh, x1 - 0.15 * fw, y1 - 0.15 * fh, face_idx,
+        )
+        f_idx, f_best, f_second = _top2_scores(face_means)
+        if f_best >= strong_face_min and (num_chars == 1 or f_best >= f_second * strong_face_ratio):
+            matched.append((f_idx, box, "face"))
+            continue
+
+        has_below = y1 < 0.96
+        if has_below:
+            below_means, below_p90s = _region_stats(
+                max(0.0, x0 - 0.55 * fw), y1, min(1.0, x1 + 0.55 * fw), min(1.0, y1 + 0.85 * fh), face_idx,
+            )
+            torso_scores = 0.5 * below_means + 0.5 * below_p90s
+        else:
+            torso_scores = np.zeros((num_chars,), dtype=np.float32)
+        t_idx, t_best, t_second = _top2_scores(torso_scores)
+        if t_best >= torso_min and (num_chars == 1 or t_best >= t_second * torso_ratio):
+            matched.append((t_idx, box, "torso"))
+            continue
+
+        if y0 > 0.04:
+            above_means, _ = _region_stats(
+                max(0.0, x0 - 0.25 * fw), max(0.0, y0 - 0.45 * fh), min(1.0, x1 + 0.25 * fw), y0, face_idx,
+            )
+            head_scores = 0.65 * face_means + 0.35 * above_means
+        else:
+            head_scores = face_means
+        h_idx, h_best, h_second = _top2_scores(head_scores)
+        if h_best >= head_fallback_min and (num_chars == 1 or h_best >= h_second * head_fallback_ratio):
+            # Do not let a weak side-halo on the face override a disagreeing neck/shoulder signal.
+            if has_below and t_best >= 0.08 and t_idx != h_idx:
+                continue
+            matched.append((h_idx, box, "head"))
+
+    return matched
+
+
+def apply_face_mask_expansion(
+    base_weights_chw: torch.Tensor,
+    matched_faces: Sequence[tuple[int, Sequence[float], str]],
+    *,
+    all_face_boxes: Optional[Sequence[Sequence[float]]] = None,
+    crop_top: float = 1.9,
+    crop_bottom: float = 1.25,
+    min_weight: float = 0.05,
+) -> torch.Tensor:
+    """Expand owning character silhouettes over matched face/head ellipses and suppress rival bleed."""
+    if (
+        not matched_faces
+        or not torch.is_tensor(base_weights_chw)
+        or base_weights_chw.ndim != 3
+        or base_weights_chw.shape[0] == 0
+        or base_weights_chw.shape[1] == 0
+        or base_weights_chw.shape[2] == 0
+    ):
+        return base_weights_chw
+
+    from .soya_spatial_face_context import expand_face_box
+
+    base = base_weights_chw.float()
+    num_chars, height, width = base.shape
+    device = base.device
+
+    ref_boxes: list[list[float]] = []
+    if all_face_boxes:
+        for raw in all_face_boxes:
+            if isinstance(raw, (list, tuple)) and len(raw) >= 4:
+                x0 = max(0.0, min(1.0, float(raw[0])))
+                y0 = max(0.0, min(1.0, float(raw[1])))
+                x1 = max(0.0, min(1.0, float(raw[2])))
+                y1 = max(0.0, min(1.0, float(raw[3])))
+                if x1 > x0 and y1 > y0:
+                    ref_boxes.append([x0, y0, x1, y1])
+    if not ref_boxes:
+        ref_boxes = [[float(v) for v in item[1][:4]] for item in matched_faces]
+
+    owner_grid_np = _voronoi_face_owner(ref_boxes, height, width)
+    owner_grid = torch.from_numpy(owner_grid_np).to(device=device) if owner_grid_np is not None else None
+
+    # Map each ref_box index to its matched char_idx (None if unmatched) so two
+    # matched faces of the SAME character never clip each other.
+    ref_box_char: list[Optional[int]] = [None] * len(ref_boxes)
+    matched_ref_indices: list[tuple[int, list[float], int]] = []
+    for entry in matched_faces:
+        char_idx = int(entry[0])
+        if char_idx < 0 or char_idx >= num_chars:
+            continue
+        box = [float(v) for v in entry[1][:4]]
+        cx = (box[0] + box[2]) * 0.5
+        cy = (box[1] + box[3]) * 0.5
+        best_ref = 0
+        best_d2 = float("inf")
+        for r_idx, rb in enumerate(ref_boxes):
+            rcx = (rb[0] + rb[2]) * 0.5
+            rcy = (rb[1] + rb[3]) * 0.5
+            d2 = (cx - rcx) ** 2 + (cy - rcy) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_ref = r_idx
+        ref_box_char[best_ref] = char_idx
+        matched_ref_indices.append((char_idx, box, best_ref))
+
+    if not matched_ref_indices:
+        return base
+
+    gy = ((torch.arange(height, device=device, dtype=torch.float32) + 0.5) / float(height)).unsqueeze(1)
+    gx = ((torch.arange(width, device=device, dtype=torch.float32) + 0.5) / float(width)).unsqueeze(0)
+
+    boost = torch.zeros_like(base)
+    suppress = torch.zeros_like(base)
+    virtual = 10000
+
+    for char_idx, box, ref_idx in matched_ref_indices:
+        x0, y0, x1, y1 = box
+        px_box = (x0 * virtual, y0 * virtual, x1 * virtual, y1 * virtual)
+        ex0, ey0, ex1, ey1 = expand_face_box(px_box, virtual, virtual, crop_top=crop_top, crop_bottom=crop_bottom)
+        ex0, ey0, ex1, ey1 = ex0 / virtual, ey0 / virtual, ex1 / virtual, ey1 / virtual
+
+        ecx = (ex0 + ex1) * 0.5
+        ecy = (ey0 + ey1) * 0.5
+        erx = max((ex1 - ex0) * 0.5, 1.0 / float(width))
+        ery = max((ey1 - ey0) * 0.5, 1.0 / float(height))
+        r_head = torch.sqrt(((gx - ecx) / erx) ** 2 + ((gy - ecy) / ery) ** 2)
+        head_mask = ((1.05 - r_head) / (1.05 - 0.72)).clamp(0.0, 1.0)
+
+        fcx = (x0 + x1) * 0.5
+        fcy = (y0 + y1) * 0.5
+        frx = max((x1 - x0) * 0.5, 0.75 / float(width))
+        fry = max((y1 - y0) * 0.5, 0.75 / float(height))
+        r_face = torch.sqrt(((gx - fcx) / frx) ** 2 + ((gy - fcy) / fry) ** 2)
+        core_mask = ((1.15 - r_face) / (1.15 - 0.85)).clamp(0.0, 1.0)
+
+        if owner_grid is not None:
+            same_char_refs = [idx for idx, c in enumerate(ref_box_char) if c == char_idx]
+            territory = owner_grid == ref_idx
+            for other_ref in same_char_refs:
+                if other_ref != ref_idx:
+                    territory = territory | (owner_grid == other_ref)
+            terr_f = territory.to(dtype=torch.float32)
+            head_mask = head_mask * terr_f
+            core_mask = core_mask * terr_f
+
+        boost[char_idx] = torch.maximum(boost[char_idx], head_mask)
+        if num_chars > 1:
+            for other in range(num_chars):
+                if other != char_idx:
+                    suppress[other] = torch.maximum(suppress[other], core_mask)
+
+    out = base * (1.0 - suppress)
+    out = torch.maximum(out, boost)
+    out = torch.where(out >= min_weight, out, torch.zeros_like(out))
+    total = out.sum(dim=0, keepdim=True).clamp(min=1.0)
+    return out / total
+
+
 class MossAttentionRouter:
     """Shared per-sample 1-Pass attention probe and silhouette mask supplier."""
 
@@ -379,10 +720,14 @@ class MossAttentionRouter:
         *,
         steps: int = 5,
         cached_masks: Optional[dict] = None,
+        latent_format=None,
+        face_tracking: bool = True,
+        face_detector=None,
     ):
+        self.steps = max(1, int(steps or 1))
         self.cached_masks = cached_masks if (isinstance(cached_masks, dict) and torch.is_tensor(cached_masks.get("weights_chw"))) else None
         self.switch_step, self.max_record_step = schedule_for_steps(
-            steps, has_cached_masks=self.cached_masks is not None,
+            self.steps, has_cached_masks=self.cached_masks is not None,
         )
         if self.cached_masks is not None:
             self.char_keys: list[str] = list(self.cached_masks.get("char_keys") or [])
@@ -402,6 +747,11 @@ class MossAttentionRouter:
             self.bg_span = torch.tensor(bg, dtype=torch.long) if bg else None
             self.text_len = int(info.get("text_len") or 0)
 
+        self._latent_format = latent_format if (face_tracking and self.cached_masks is None) else None
+        self._face_detector = face_detector
+        self._previewer = None
+        self._face_tracking_disabled = False
+
         self._cond_step = 0
         self.current_step = -1
         self._lat_h = 0
@@ -411,6 +761,12 @@ class MossAttentionRouter:
         self._acc_count = 0
         self._weights_cache: Optional[torch.Tensor] = None
         self._weights_cache_count = -1
+        self._all_face_boxes: list[list[float]] = []
+        self._matched_faces: list[tuple[int, list[float], str]] = []
+        self._face_epoch = 0
+        self._last_face_step = -1
+        self._expanded_weights_cache: Optional[torch.Tensor] = None
+        self._expanded_weights_cache_key: Optional[tuple[int, int]] = None
 
     def reset(self) -> None:
         self._cond_step = 0
@@ -422,10 +778,25 @@ class MossAttentionRouter:
         self._acc_count = 0
         self._weights_cache = None
         self._weights_cache_count = -1
+        self._all_face_boxes = []
+        self._matched_faces = []
+        self._face_epoch = 0
+        self._last_face_step = -1
+        self._expanded_weights_cache = None
+        self._expanded_weights_cache_key = None
 
     @property
     def active(self) -> bool:
         return bool(self.char_keys) and (self.cached_masks is not None or self.text_len > 0)
+
+    @property
+    def can_observe_faces(self) -> bool:
+        return (
+            self.cached_masks is None
+            and not self._face_tracking_disabled
+            and self._latent_format is not None
+            and bool(self.char_keys)
+        )
 
     def is_warming_up(self) -> bool:
         if self.cached_masks is not None:
@@ -444,8 +815,10 @@ class MossAttentionRouter:
                     self._acc_count = 0
                     self._weights_cache = None
                     self._weights_cache_count = -1
+                    self._expanded_weights_cache = None
+                    self._expanded_weights_cache_key = None
 
-    def _current_weights_chw(self) -> Optional[torch.Tensor]:
+    def _base_weights_chw(self) -> Optional[torch.Tensor]:
         if self.cached_masks is not None:
             return self.cached_masks["weights_chw"]
         if self._acc_char is None or self._acc_count == 0:
@@ -456,6 +829,108 @@ class MossAttentionRouter:
             self._weights_cache = compute_attention_weights(mean_char, mean_bg)
             self._weights_cache_count = self._acc_count
         return self._weights_cache
+
+    def _current_weights_chw(self) -> Optional[torch.Tensor]:
+        base = self._base_weights_chw()
+        if base is None:
+            return None
+        if self.cached_masks is not None or not self._matched_faces:
+            return base
+        cache_key = (self._acc_count, self._face_epoch)
+        if self._expanded_weights_cache is None or self._expanded_weights_cache_key != cache_key:
+            self._expanded_weights_cache = apply_face_mask_expansion(
+                base,
+                self._matched_faces,
+                all_face_boxes=self._all_face_boxes,
+            )
+            self._expanded_weights_cache_key = cache_key
+        return self._expanded_weights_cache
+
+    def observe_faces(self, step: int, x0: torch.Tensor) -> None:
+        """Detect faces on CPU from the linear ``x0`` preview and expand silhouette masks."""
+        if not self.can_observe_faces:
+            return
+        base = self._base_weights_chw()
+        if base is None:
+            return
+        started = time.perf_counter()
+        try:
+            if self._previewer is None:
+                self._previewer = _build_latent_previewer(self._latent_format)
+                if self._previewer is None:
+                    self._face_tracking_disabled = True
+                    return
+            preview = _decode_x0_preview(x0, self._previewer)
+            if preview is None:
+                return
+            detector = self._face_detector
+            if detector is None:
+                from .soya_face_tracking import _detect
+                detector = _detect
+            raw_boxes = detector(preview) or []
+            pw = float(max(1, preview.width))
+            ph = float(max(1, preview.height))
+            norm_boxes = _dedupe_face_boxes([
+                [
+                    float(box[0]) / pw,
+                    float(box[1]) / ph,
+                    float(box[2]) / pw,
+                    float(box[3]) / ph,
+                ]
+                for box in raw_boxes
+                if isinstance(box, (list, tuple)) and len(box) >= 4
+            ])
+            if not norm_boxes:
+                # Clear a Step-0-only detection if a cleaner Step 1 preview sees no faces.
+                if step == 1 and self._last_face_step == 0 and self._matched_faces:
+                    self._all_face_boxes = []
+                    self._matched_faces = []
+                    self._face_epoch += 1
+                    self._last_face_step = -1
+                log.debug(
+                    "[MOSS:ATTN:FACE] step=%d detected=0 (%.1fms)",
+                    step, (time.perf_counter() - started) * 1000.0,
+                )
+                return
+
+            matched = match_faces_to_attention_weights(base, norm_boxes)
+            if matched:
+                self._all_face_boxes = norm_boxes
+                self._matched_faces = matched
+                self._face_epoch += 1
+                self._last_face_step = step
+            elif step == 1 and self._last_face_step == 0 and self._matched_faces:
+                self._all_face_boxes = []
+                self._matched_faces = []
+                self._face_epoch += 1
+                self._last_face_step = -1
+
+            details = [
+                f"{self.char_names[c]}({reason})"
+                for c, _, reason in matched
+                if 0 <= c < len(self.char_names)
+            ]
+            log.info(
+                "[MOSS:ATTN:FACE] step=%d preview=%dx%d detected=%d matched=%d %s (%.1fms)",
+                step, preview.width, preview.height, len(norm_boxes), len(matched),
+                details, (time.perf_counter() - started) * 1000.0,
+            )
+        except Exception as exc:
+            self._face_tracking_disabled = True
+            log.warning("[MOSS:ATTN:FACE] Disabled after step=%d error: %s", step, exc)
+
+    def export_face_positions(self) -> list[dict]:
+        """Return matched face positions in normalized ``[x0, y0, x1, y1]`` canvas coordinates."""
+        if self.cached_masks is not None:
+            return list(self.cached_masks.get("face_positions") or [])
+        return [
+            {
+                "name": self.char_names[char_idx],
+                "bbox": [round(float(v), 5) for v in box],
+            }
+            for char_idx, box, _ in self._matched_faces
+            if 0 <= char_idx < len(self.char_names)
+        ]
 
     def weights_for(
         self,
@@ -498,7 +973,7 @@ class MossAttentionRouter:
         return stacked.to(device=device, dtype=dtype)
 
     def export_cached_masks(self) -> Optional[dict]:
-        """Return converged ``(C, H, W)`` CPU weights for downstream Hiresfix reuse."""
+        """Return converged ``(C, H, W)`` CPU weights and matched faces for Hiresfix/UI reuse."""
         weights = self._current_weights_chw()
         if weights is None:
             return None
@@ -506,6 +981,7 @@ class MossAttentionRouter:
             "char_names": list(self.char_names),
             "char_keys": list(self.char_keys),
             "weights_chw": weights.detach().cpu().clone(),
+            "face_positions": self.export_face_positions(),
         }
 
     def _probe_attention(self, q: torch.Tensor, k: torch.Tensor, heads: int, transformer_options: dict) -> None:
@@ -650,9 +1126,17 @@ def patch_moss_attention_router(
     cached_masks: Optional[dict] = None,
     source_model=None,
     mask_sink: Optional[dict] = None,
+    face_tracking: bool = True,
 ):
     """Attach a shared 1-Pass MOSS attention router outermost on ``model``."""
-    router = MossAttentionRouter(token_info, steps=steps, cached_masks=cached_masks)
+    latent_format = getattr(getattr(model, "model", None), "latent_format", None)
+    router = MossAttentionRouter(
+        token_info,
+        steps=steps,
+        cached_masks=cached_masks,
+        latent_format=latent_format,
+        face_tracking=face_tracking,
+    )
     if not router.active:
         return model
 
@@ -675,6 +1159,24 @@ def patch_moss_attention_router(
 
     def sample_wrapper(executor, *args, **kwargs):
         router.reset()
+        if router.can_observe_faces:
+            sigmas = args[3] if len(args) > 3 else kwargs.get("sigmas")
+            total_steps = max(1, len(sigmas) - 1) if sigmas is not None else router.steps
+            checkpoints = face_observation_steps(total_steps, switch_step=router.switch_step)
+            if checkpoints:
+                callback = args[5] if len(args) > 5 else kwargs.get("callback")
+
+                def observe(step, x0, x, total_steps_arg):
+                    if callback is not None:
+                        callback(step, x0, x, total_steps_arg)
+                    if step in checkpoints:
+                        router.observe_faces(step, x0)
+
+                if len(args) > 5:
+                    args = list(args)
+                    args[5] = observe
+                else:
+                    kwargs["callback"] = observe
         try:
             return executor(*args, **kwargs)
         finally:
@@ -685,11 +1187,12 @@ def patch_moss_attention_router(
                 if isinstance(mask_sink, dict):
                     mask_sink["exported"] = exported
             log.info(
-                "[MOSS:ATTN] finished: mode=%s chars=%s steps_probed=%d layers_sampled=%d",
+                "[MOSS:ATTN] finished: mode=%s chars=%s steps_probed=%d layers_sampled=%d faces_matched=%d",
                 "cached-hires" if router.cached_masks is not None else f"1pass(switch={router.switch_step})",
                 router.char_names,
                 min(router._cond_step, router.max_record_step),
                 router._acc_count,
+                len(router._matched_faces),
             )
 
     patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, MOSS_ATTN_ROUTER_WRAPPER_KEY)
@@ -705,10 +1208,11 @@ def patch_moss_attention_router(
     patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, MOSS_ATTN_ROUTER_WRAPPER_KEY, sample_wrapper)
 
     log.info(
-        "[MOSS:ATTN] enabled: mode=%s chars=%s switch_step=%d max_record_step=%d",
+        "[MOSS:ATTN] enabled: mode=%s chars=%s switch_step=%d max_record_step=%d face_tracking=%s",
         "cached-hires" if router.cached_masks is not None else "online-1pass",
         router.char_names,
         router.switch_step,
         router.max_record_step,
+        router.can_observe_faces,
     )
     return patched

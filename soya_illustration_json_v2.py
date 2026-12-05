@@ -1323,11 +1323,14 @@ def register_illustration_v2(class_mappings, display_mappings):
                     from .soya_moss_attention_routing import export_attention_mask_preview
                     exported_masks = moss_mask_sink["exported"]
                     reference = export_attention_mask_preview(exported_masks)
+                    face_positions = list(exported_masks.get("face_positions") or [])
+                    mask_ui = {}
                     if reference is not None:
-                        mask_ui = {
-                            "soya_dynamic_mask": [reference],
-                            "soya_moss_mask_chars": list(exported_masks.get("char_names") or []),
-                        }
+                        mask_ui["soya_dynamic_mask"] = [reference]
+                        mask_ui["soya_moss_mask_chars"] = list(exported_masks.get("char_names") or [])
+                    if face_positions:
+                        mask_ui["soya_face_positions"] = face_positions
+                    if mask_ui:
                         if isinstance(result, dict):
                             merged_ui = dict(result.get("ui") or {})
                             merged_ui.update(mask_ui)
