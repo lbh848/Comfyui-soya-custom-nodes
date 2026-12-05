@@ -72,6 +72,7 @@ _DROP_FOR_ENCODE = (
     "uuids",
     "optimized_attention_override",
     "patches_replace",
+    "soya_moss_attention_router",
 )
 
 TESTED_COMFYUI = "0.43.0 to 0.47.0"
@@ -1172,6 +1173,7 @@ class Reader:
         strength: float = 1.0,
         uncond_scale: float = 0.0,
         regional: bool = False,
+        attention_routed: bool = False,
         ops=None,
         base_model=None,
     ):
@@ -1180,6 +1182,7 @@ class Reader:
         self.strength = float(strength)
         self.uncond_scale = min(1.0, max(0.0, float(uncond_scale)))
         self.regional = bool(regional)
+        self.attention_routed = bool(attention_routed) and self.regional
         self.ops = ops
         self._base = None if base_model is None else weakref.ref(base_model)
         h = hashlib.sha1()
@@ -1273,14 +1276,16 @@ class Reader:
             )
         return caches
 
-    def _build_regional_plan(self, caches: List[RefCache], biases: List[Optional[torch.Tensor]], h: int, w: int, device, dtype):
-        from .soya_moss_spatial_lora import token_weights
-
-        active_indices = [idx for idx, (slot, cache) in enumerate(zip(self.slots, caches))
-                          if cache.total > 0 and slot.boxes]
-        if not active_indices:
-            return None, None
-        weights = token_weights([self.slots[idx].boxes for idx in active_indices], h, w, device, dtype)
+    def _plan_from_weights(
+        self,
+        weights: torch.Tensor,
+        active_indices: Sequence[int],
+        caches: List[RefCache],
+        biases: List[Optional[torch.Tensor]],
+        h: int,
+        w: int,
+        device,
+    ):
         union_mask = weights.sum(0) > 0
         union_idx = union_mask.nonzero(as_tuple=False).flatten()
         if not union_idx.numel():
@@ -1301,6 +1306,16 @@ class Reader:
             return None, None
         return union_idx, slot_plans
 
+    def _build_regional_plan(self, caches: List[RefCache], biases: List[Optional[torch.Tensor]], h: int, w: int, device, dtype):
+        from .soya_moss_spatial_lora import token_weights
+
+        active_indices = [idx for idx, (slot, cache) in enumerate(zip(self.slots, caches))
+                          if cache.total > 0 and slot.boxes]
+        if not active_indices:
+            return None, None
+        weights = token_weights([self.slots[idx].boxes for idx in active_indices], h, w, device, dtype)
+        return self._plan_from_weights(weights, active_indices, caches, biases, h, w, device)
+
     def wrapper(self, executor, x, timestep, context, transformer_options={}, **kwargs):
         cu = list(transformer_options.get("cond_or_uncond") or [0])
         if not self.active or (0 not in cu and self.uncond_scale <= 0.0):
@@ -1310,6 +1325,12 @@ class Reader:
                 "SnapRef Moss cannot read in a call that also carries ComfyUI's own reference latents. "
                 "Use one or the other."
             )
+        router = None
+        if self.regional and self.attention_routed:
+            from .soya_moss_attention_routing import MOSS_ATTN_ROUTER_KEY
+            router = transformer_options.get(MOSS_ATTN_ROUTER_KEY)
+            if router is not None and router.is_warming_up():
+                return executor(x, timestep, context, transformer_options, **kwargs)
         dm = executor.class_obj
         install(dm)
         caches = self.caches_for(dm, x, transformer_options)
@@ -1324,7 +1345,20 @@ class Reader:
         union_idx = None
         slot_plans = None
         if self.regional:
-            union_idx, slot_plans = self._build_regional_plan(caches, biases, h, w, x.device, x.dtype)
+            if self.attention_routed and router is not None:
+                active_indices = [idx for idx, cache in enumerate(caches) if cache.total > 0]
+                if not active_indices:
+                    return executor(x, timestep, context, transformer_options, **kwargs)
+                weights = router.weights_for(
+                    [self.slots[idx].name for idx in active_indices], h, w, x.device, x.dtype,
+                )
+                if weights is None:
+                    return executor(x, timestep, context, transformer_options, **kwargs)
+                union_idx, slot_plans = self._plan_from_weights(
+                    weights, active_indices, caches, biases, h, w, x.device,
+                )
+            else:
+                union_idx, slot_plans = self._build_regional_plan(caches, biases, h, w, x.device, x.dtype)
             if union_idx is None:
                 return executor(x, timestep, context, transformer_options, **kwargs)
         elif caches[0].total == 0:
@@ -1430,7 +1464,12 @@ def _prepare_reference(
     return Reference(latent, None if keep is None else torch.from_numpy(keep), pic.weight, note)
 
 
-def _scene_character_boxes(layout: dict, workflow: dict) -> tuple[set[str], dict[str, list[tuple[float, float, float, float]]]]:
+def _scene_character_boxes(
+    layout: dict,
+    workflow: dict,
+    *,
+    warn_missing: bool = True,
+) -> tuple[set[str], dict[str, list[tuple[float, float, float, float]]]]:
     """Return (distinct lower-cased character names in layout, casefolded name -> boxes)."""
     items = [
         item for item in (layout.get("items") or [])
@@ -1444,7 +1483,8 @@ def _scene_character_boxes(layout: dict, workflow: dict) -> tuple[set[str], dict
     try:
         raw_boxes = character_boxes(layout, workflow)
     except ValueError as exc:
-        log.warning("[MOSS:SNAPREF] character bbox parsing skipped: %s", exc)
+        if warn_missing:
+            log.warning("[MOSS:SNAPREF] character bbox parsing skipped: %s", exc)
         return scene_names, {}
     by_lower: dict[str, list[tuple[float, float, float, float]]] = {}
     for name, boxes in raw_boxes.items():
@@ -1556,16 +1596,29 @@ class SoyaMossSnapRefV2_mdsoya:
         workflow = payload.get("workflow") if isinstance(payload.get("workflow"), dict) else {}
         sequential_offload = read_field(payload, "workflow.sequential_offload", False) is True
 
-        scene_names, boxes_by_name = _scene_character_boxes(layout, workflow)
-        regional = (len(grouped) > 1 or len(scene_names) > 1) and bool(boxes_by_name)
+        from .soya_moss_attention_routing import resolve_character_routing
+
+        routing = resolve_character_routing(payload)
+        scene_names, boxes_by_name = _scene_character_boxes(
+            layout, workflow, warn_missing=(routing != "attention"),
+        )
+        is_multi = len(grouped) > 1 or len(scene_names) > 1
+        attention_routed = is_multi and routing == "attention"
+        regional = is_multi and (attention_routed or bool(boxes_by_name))
 
         slots: List[CharacterSlot] = []
         notes: List[str] = []
         for key, (display_name, entries) in grouped.items():
             slot_boxes = boxes_by_name.get(key) if regional else None
-            if regional and not slot_boxes:
+            if regional and not attention_routed and not slot_boxes:
                 log.warning(
                     "[MOSS:SNAPREF] skipping character %r in multi-character regional mode: no matching bbox in moss.items",
+                    display_name,
+                )
+                continue
+            if attention_routed and scene_names and key not in scene_names:
+                log.warning(
+                    "[MOSS:SNAPREF] skipping character %r in attention-routed multi-character mode: not present in moss.items",
                     display_name,
                 )
                 continue
@@ -1593,13 +1646,17 @@ class SoyaMossSnapRefV2_mdsoya:
             strength=strength,
             uncond_scale=1.0 - fidelity,
             regional=regional,
+            attention_routed=attention_routed,
             base_model=model.model,
+        )
+        mode_label = (
+            "regional-attention" if attention_routed else ("regional-bbox" if regional else "global")
         )
         log.info(
             "[MOSS:SNAPREF] %s (%s): mode=%s slots=%d [%s], strength=%g, fidelity=%g, mp=%g, bg=%s",
             ad.name,
             "/".join(sorted(ad.stored)),
-            "regional" if regional else "global",
+            mode_label,
             len(slots),
             "; ".join(notes),
             strength,

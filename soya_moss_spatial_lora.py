@@ -19,6 +19,11 @@ from comfy.weight_adapter import LoRAAdapter, LoHaAdapter, LoKrAdapter
 
 from .soya_batch_lora_loader import SoyaBatchLoraLoader_mdsoya
 from .soya_character_lora import is_linear_projection
+from .soya_moss_attention_routing import (
+    MOSS_ATTN_ROUTER_KEY,
+    character_names_in_layout,
+    resolve_character_routing,
+)
 
 _KEY = "soya_moss_spatial_lora"
 _BASE_KEY = "soya_moss_spatial_base"
@@ -83,8 +88,10 @@ def token_weights(boxes, height, width, device, dtype):
 
 
 class _Runtime:
-    def __init__(self, boxes, patches):
+    def __init__(self, boxes, patches, *, names=None, routing="bbox"):
         self.boxes, self.patches = boxes, patches
+        self.names = list(names) if names is not None else []
+        self.routing = str(routing or "bbox")
         self.adapters = {}
         self.active = False
 
@@ -136,9 +143,24 @@ def _diffusion_wrapper(executor, *args, **kwargs):
     ref_count = (sum(r.shape[-2] * r.shape[-1] for r in refs)
                  if method in ("index", "index_timestep_zero") else 0)
     sequence_length = height * width + context.shape[1] + ref_count
-    weights = token_weights(runtime.boxes, height, width, x.device, x.dtype)
+    if runtime.routing == "attention":
+        router = options.get(MOSS_ATTN_ROUTER_KEY)
+        if router is not None:
+            if router.is_warming_up():
+                return executor(*args, **kwargs)
+            weights = router.weights_for(runtime.names, height, width, x.device, x.dtype)
+            if weights is None:
+                return executor(*args, **kwargs)
+        elif runtime.boxes and all(runtime.boxes):
+            weights = token_weights(runtime.boxes, height, width, x.device, x.dtype)
+        else:
+            return executor(*args, **kwargs)
+    else:
+        weights = token_weights(runtime.boxes, height, width, x.device, x.dtype)
     regions = [(indices, weight.index_select(0, indices))
                for weight in weights for indices in [(weight > 0).nonzero().flatten()]]
+    if not any(indices.numel() for indices, _ in regions):
+        return executor(*args, **kwargs)
     handles, force_forward = [], []
     previous_preprocess = dit.__dict__.get("preprocess_refs")
     preprocess = dit.preprocess_refs
@@ -247,7 +269,16 @@ class SoyaMossSpatialLoraV2_mdsoya:
             return model, clip, "MOSS BBox LoRA: disabled"
         if not isinstance(model.get_model_object("diffusion_model"), MOSSImage):
             raise ValueError("MOSS BBox LoRA requires ComfyUI's MOSSImage model")
-        boxes = character_boxes(layout, workflow)
+        routing = resolve_character_routing(payload)
+        if routing == "attention":
+            scene_names = {n.casefold(): n for n in character_names_in_layout(layout)}
+            try:
+                boxes = character_boxes(layout, workflow)
+            except ValueError:
+                boxes = {}
+        else:
+            boxes = character_boxes(layout, workflow)
+            scene_names = {}
         has_characters = any(item.get("label") == "character" for item in layout.get("items", []) if isinstance(item, dict))
         global_loras, regional, names, info = [], [], [], []
         for entry in config.get("list", []):
@@ -264,7 +295,10 @@ class SoyaMossSpatialLoraV2_mdsoya:
             if not name or not has_characters:
                 global_loras.append(entry)
                 continue
-            if name not in boxes:
+            if routing == "attention":
+                if name.casefold() not in scene_names:
+                    raise ValueError(f"MOSS Attention LoRA: character {name!r} not found in moss.items")
+            elif name not in boxes:
                 raise ValueError(f"MOSS BBox LoRA: no named bbox for character {name!r}")
             if name not in names:
                 names.append(name)
@@ -284,10 +318,14 @@ class SoyaMossSpatialLoraV2_mdsoya:
             mapped, skipped = _spatial_patches(model, lora, slot, strength)
             for path, entries in mapped.items():
                 patches.setdefault(path, []).extend(entries)
-            info.append(f"BBox: {names[slot]}, strength={strength}, layers={len(mapped)}, boxes={len(boxes[names[slot]])}")
+            if routing == "attention":
+                info.append(f"Attention: {names[slot]}, strength={strength}, layers={len(mapped)}")
+            else:
+                info.append(f"BBox: {names[slot]}, strength={strength}, layers={len(mapped)}, boxes={len(boxes[names[slot]])}")
             if skipped:
                 info.append(f"Excluded non-spatial components ({len(skipped)}): {', '.join(skipped)}")
         if patches:
-            runtime = _Runtime([boxes[name] for name in names], patches)
+            runtime_boxes = [boxes.get(name, []) for name in names] if routing == "attention" else [boxes[name] for name in names]
+            runtime = _Runtime(runtime_boxes, patches, names=names, routing=routing)
             model = attach_spatial_lora(model, runtime)
         return model, clip, "\n".join(info)

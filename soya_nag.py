@@ -30,6 +30,7 @@ _MOSS_NEG_STRIP_KEYS = (
     "optimized_attention_override",
     "snapref_moss_run",
     "snapref_moss_encode",
+    "soya_moss_attention_router",
     _MOSS_STATE_KEY,
 )
 _SPATIAL_LORA_ANIMA_KEY = "soya_spatial_lora"
@@ -445,12 +446,13 @@ def patch_moss_nag(model, negative, *, scale: float = DEFAULT_NAG_SCALE,
             pref_fn = getattr(getattr(block, "comfy_attention", None), "function", None)
 
             def run_base_attention(func, *a, **kw):
+                base_fn = pref_fn or func
                 if prev_attn_override is not None:
-                    return prev_attn_override(func, *a, **kw)
-                return (pref_fn or func)(*a, **kw)
+                    return prev_attn_override(base_fn, *a, **kw)
+                return base_fn(*a, **kw)
 
             def record_neg_attention(func, *a, **kw):
-                out = run_base_attention(func, *a, **kw)
+                out = (pref_fn or func)(*a, **kw)
                 state["buf"].copy_(out[:, :n])
                 return out
 

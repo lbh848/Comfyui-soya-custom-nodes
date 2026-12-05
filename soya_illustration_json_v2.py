@@ -680,10 +680,33 @@ class SoyaMossPromptEncodeV2_mdsoya:
 
     def encode(self, clip, prompt_json):
         from .soya_model_memory import model_phase
+        from .soya_moss_attention_routing import (
+            MOSS_CHAR_TOKENS_META_KEY,
+            extract_moss_character_tokens,
+            resolve_character_routing,
+        )
         payload = read_payload(prompt_json)
         sequential_offload = read_field(payload, "workflow.sequential_offload", False) is True
+        moss_text = field_value(payload, "moss", "STRING")
+        layout = read_field(payload, "moss", {})
+        routing = resolve_character_routing(payload)
         with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
-            return (clip.encode_from_tokens_scheduled(clip.tokenize(field_value(payload, "moss", "STRING"))),)
+            tokens = clip.tokenize(moss_text)
+            cond = clip.encode_from_tokens_scheduled(tokens)
+        if routing == "attention" and isinstance(layout, dict):
+            token_info = extract_moss_character_tokens(clip, moss_text, layout, tokens_dict=tokens)
+            if (
+                token_info is not None
+                and isinstance(cond, list)
+                and cond
+                and isinstance(cond[0], (list, tuple))
+                and len(cond[0]) >= 2
+                and isinstance(cond[0][1], dict)
+            ):
+                meta = dict(cond[0][1])
+                meta[MOSS_CHAR_TOKENS_META_KEY] = token_info
+                cond = [[cond[0][0], meta], *cond[1:]]
+        return (cond,)
 
 
 class SoyaMossNegativeEncodeV2_mdsoya:
@@ -1127,6 +1150,7 @@ def register_illustration_v2(class_mappings, display_mappings):
 
             def execute(self, prompt_json, **kwargs):
                 kwargs = self.prepare_inputs(prompt_json, kwargs)
+                raw_input_model = kwargs.get("model")
                 if spec["base"] in SAGE_ATTENTION_BASES and "sage_attention" in kwargs:
                     kwargs["sage_attention"] = _resolve_sage_attention_mode(
                         kwargs["sage_attention"], spec["name"]
@@ -1191,6 +1215,44 @@ def register_illustration_v2(class_mappings, display_mappings):
                     from .soya_illustration_stages import prepare_hires_model
                     kwargs["model"] = prepare_hires_model(kwargs["model"], kwargs.get("clip"), kwargs["vae"],
                                                           kwargs["positive"], kwargs["image"], **regions)
+                if spec["name"] in {"SoyaKSamplerV2_moss_mdsoya", "SoyaKSamplerV2_720e4d13_mdsoya", "SoyaHiresfixToggleV2_moss_mdsoya"}:
+                    moss_sampler_active = (
+                        spec["name"] != "SoyaHiresfixToggleV2_moss_mdsoya"
+                        or str(kwargs.get("enable", "")).strip().lower() in {"true", "1", "yes", "on"}
+                    )
+                    if moss_sampler_active:
+                        from .soya_moss_attention_routing import (
+                            MOSS_ATTN_MASKS_ATTACHMENT,
+                            MOSS_CHAR_TOKENS_META_KEY,
+                            model_needs_moss_attention_routing,
+                            patch_moss_attention_router,
+                        )
+                        if model_needs_moss_attention_routing(kwargs.get("model")):
+                            positive = kwargs.get("positive")
+                            token_info = None
+                            if (
+                                isinstance(positive, (list, tuple))
+                                and positive
+                                and isinstance(positive[0], (list, tuple))
+                                and len(positive[0]) >= 2
+                                and isinstance(positive[0][1], dict)
+                            ):
+                                token_info = positive[0][1].get(MOSS_CHAR_TOKENS_META_KEY)
+                            cached_masks = None
+                            if (
+                                spec["name"] == "SoyaHiresfixToggleV2_moss_mdsoya"
+                                and raw_input_model is not None
+                                and hasattr(raw_input_model, "get_attachment")
+                            ):
+                                cached_masks = raw_input_model.get_attachment(MOSS_ATTN_MASKS_ATTACHMENT)
+                            if cached_masks is not None or token_info is not None:
+                                kwargs["model"] = patch_moss_attention_router(
+                                    kwargs["model"],
+                                    token_info,
+                                    steps=int(kwargs.get("steps") or 5),
+                                    cached_masks=cached_masks,
+                                    source_model=raw_input_model if cached_masks is None else None,
+                                )
                 if spec["base"] != "SoyaFirstSampler_mdsoya":
                     nag_config = kwargs.pop("_nag_config", None)
                     if isinstance(nag_config, dict) and nag_config.get("enabled"):
