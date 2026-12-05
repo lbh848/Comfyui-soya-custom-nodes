@@ -598,7 +598,7 @@ def apply_face_mask_expansion(
     matched_faces: Sequence[tuple[int, Sequence[float], str]],
     *,
     all_face_boxes: Optional[Sequence[Sequence[float]]] = None,
-    crop_top: float = 1.9,
+    crop_top: float = 2.5,
     crop_bottom: float = 1.25,
     min_weight: float = 0.05,
 ) -> torch.Tensor:
@@ -632,13 +632,10 @@ def apply_face_mask_expansion(
     if not ref_boxes:
         ref_boxes = [[float(v) for v in item[1][:4]] for item in matched_faces]
 
-    owner_grid_np = _voronoi_face_owner(ref_boxes, height, width)
-    owner_grid = torch.from_numpy(owner_grid_np).to(device=device) if owner_grid_np is not None else None
-
     # Map each ref_box index to its matched char_idx (None if unmatched) so two
-    # matched faces of the SAME character never clip each other.
+    # matched faces of the SAME character never suppress or clip each other, while
+    # an unmatched face still protects its own core from a neighbor's hair padding.
     ref_box_char: list[Optional[int]] = [None] * len(ref_boxes)
-    matched_ref_indices: list[tuple[int, list[float], int]] = []
     for entry in matched_faces:
         char_idx = int(entry[0])
         if char_idx < 0 or char_idx >= num_chars:
@@ -656,19 +653,20 @@ def apply_face_mask_expansion(
                 best_d2 = d2
                 best_ref = r_idx
         ref_box_char[best_ref] = char_idx
-        matched_ref_indices.append((char_idx, box, best_ref))
 
-    if not matched_ref_indices:
+    if not any(c is not None for c in ref_box_char):
         return base
 
     gy = ((torch.arange(height, device=device, dtype=torch.float32) + 0.5) / float(height)).unsqueeze(1)
     gx = ((torch.arange(width, device=device, dtype=torch.float32) + 0.5) / float(width)).unsqueeze(0)
 
-    boost = torch.zeros_like(base)
-    suppress = torch.zeros_like(base)
     virtual = 10000
+    face_cores: list[torch.Tensor] = []
+    head_masks: list[torch.Tensor] = []
+    head_radii: list[torch.Tensor] = []
+    core_radii: list[torch.Tensor] = []
 
-    for char_idx, box, ref_idx in matched_ref_indices:
+    for box in ref_boxes:
         x0, y0, x1, y1 = box
         px_box = (x0 * virtual, y0 * virtual, x1 * virtual, y1 * virtual)
         ex0, ey0, ex1, ey1 = expand_face_box(px_box, virtual, virtual, crop_top=crop_top, crop_bottom=crop_bottom)
@@ -679,7 +677,7 @@ def apply_face_mask_expansion(
         erx = max((ex1 - ex0) * 0.5, 1.0 / float(width))
         ery = max((ey1 - ey0) * 0.5, 1.0 / float(height))
         r_head = torch.sqrt(((gx - ecx) / erx) ** 2 + ((gy - ecy) / ery) ** 2)
-        head_mask = ((1.05 - r_head) / (1.05 - 0.72)).clamp(0.0, 1.0)
+        head_mask = ((1.05 - r_head) / (1.05 - 0.75)).clamp(0.0, 1.0)
 
         fcx = (x0 + x1) * 0.5
         fcy = (y0 + y1) * 0.5
@@ -688,21 +686,41 @@ def apply_face_mask_expansion(
         r_face = torch.sqrt(((gx - fcx) / frx) ** 2 + ((gy - fcy) / fry) ** 2)
         core_mask = ((1.15 - r_face) / (1.15 - 0.85)).clamp(0.0, 1.0)
 
-        if owner_grid is not None:
-            same_char_refs = [idx for idx, c in enumerate(ref_box_char) if c == char_idx]
-            territory = owner_grid == ref_idx
-            for other_ref in same_char_refs:
-                if other_ref != ref_idx:
-                    territory = territory | (owner_grid == other_ref)
-            terr_f = territory.to(dtype=torch.float32)
-            head_mask = head_mask * terr_f
-            core_mask = core_mask * terr_f
+        face_cores.append(core_mask)
+        head_masks.append(torch.maximum(head_mask, core_mask))
+        head_radii.append(r_head)
+        core_radii.append(r_face)
 
-        boost[char_idx] = torch.maximum(boost[char_idx], head_mask)
+    # Resolve overlapping faces cleanly (matching ANIMA's face-core priority):
+    # 1. A detected face core outranks another face's hair padding.
+    # 2. Overlapping head ellipses split by normalized head-ellipse radius r_head.
+    core_stack = torch.stack(core_radii, dim=0)             # (N, H, W)
+    in_core = core_stack <= 1.05
+    any_core = in_core.any(dim=0)                           # (H, W)
+    core_score = torch.where(in_core, core_stack, torch.full_like(core_stack, float("inf")))
+    head_score = torch.stack(head_radii, dim=0)             # (N, H, W)
+    effective_score = torch.where(any_core.unsqueeze(0), core_score, head_score)
+    winner_ref = torch.argmin(effective_score, dim=0)       # (H, W)
+
+    boost = torch.zeros_like(base)
+    suppress = torch.zeros_like(base)
+
+    for ref_idx, char_idx in enumerate(ref_box_char):
+        if char_idx is None:
+            continue
+        same_char_refs = [idx for idx, c in enumerate(ref_box_char) if c == char_idx]
+        territory = winner_ref == ref_idx
+        for other_ref in same_char_refs:
+            if other_ref != ref_idx:
+                territory = territory | (winner_ref == other_ref)
+        terr_f = territory.to(dtype=torch.float32)
+
+        owned_head = head_masks[ref_idx] * terr_f
+        boost[char_idx] = torch.maximum(boost[char_idx], owned_head)
         if num_chars > 1:
             for other in range(num_chars):
                 if other != char_idx:
-                    suppress[other] = torch.maximum(suppress[other], core_mask)
+                    suppress[other] = torch.maximum(suppress[other], owned_head)
 
     out = base * (1.0 - suppress)
     out = torch.maximum(out, boost)
