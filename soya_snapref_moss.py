@@ -1602,9 +1602,10 @@ class SoyaMossSnapRefV2_mdsoya:
         scene_names, boxes_by_name = _scene_character_boxes(
             layout, workflow, warn_missing=(routing != "attention"),
         )
+        matched_scene_ref = bool(scene_names) and any(key in scene_names for key in grouped)
         is_multi = len(grouped) > 1 or len(scene_names) > 1
-        attention_routed = is_multi and routing == "attention"
-        regional = is_multi and (attention_routed or bool(boxes_by_name))
+        attention_routed = routing == "attention" and matched_scene_ref
+        regional = attention_routed or (is_multi and bool(boxes_by_name))
 
         slots: List[CharacterSlot] = []
         notes: List[str] = []
