@@ -25,16 +25,22 @@ hires.fix) still run an automatic VRAM pressure check before each CUDA phase:
   inactive models are offloaded and both the text encoder and DiT stay resident
   in VRAM. AIMDO keeps a conservative headroom floor (up to 2 GiB, capped at a
   quarter of VRAM) above its 256 MB compile-time floor.
-- If currently free VRAM is below the active model's unloaded weights plus its
-  phase working margin (for example on 8–16 GB GPUs where Qwen3.5-9B + MOSS
-  DiT + activations + desktop allocations exceed dedicated VRAM), only the
-  estimated VRAM shortfall is freed from inactive models on the same CUDA
-  device (least-recently-used first, at 32 MiB DynamicVRAM page granularity
-  while retaining host caches). Remaining pages of the inactive model stay hot
-  in VRAM and are reused on the next phase via ComfyUI's native block prefetch.
-  AIMDO keeps the 2 GiB headroom floor when the active model fits after partial
-  eviction, and raises it to up to 3 GiB (capped at half of VRAM) only when the
-  single active model still exceeds free VRAM (such as on an 8 GB GPU).
+- If currently free VRAM is below the active model's unloaded working weights
+  plus its phase working margin (3 GiB for DiT, 2.5 GiB for text encoder, 2 GiB
+  for VAE), the guard first trims unused allocator caches (`soft_empty_cache`)
+  and, if pressure remains outside DiT, releases auxiliary GPU caches before
+  evicting any model weights. DynamicVRAM models also track their observed
+  non-tight working peak so untouched weights (such as unused heads on quantized
+  text encoders) do not trigger phantom evictions.
+- When VRAM is still below the phase requirement (for example on 8–12 GB GPUs or
+  tight desktop VRAM), only the estimated VRAM shortfall is freed from inactive
+  models on the same CUDA device (least-recently-used first, at 32 MiB
+  DynamicVRAM page granularity while retaining host caches). Remaining pages of
+  the inactive model stay hot in VRAM and are reused on the next phase via
+  ComfyUI's native block prefetch. AIMDO keeps the 2 GiB headroom floor when the
+  active model fits after partial eviction, and raises it to up to 3 GiB (capped
+  at half of VRAM) only when the single active model still exceeds free VRAM
+  (such as on an 8 GB GPU).
 - After MOSS sampling completes, if free VRAM is below the downstream VAE
   margin (up to 2.5 GiB, capped at a third of VRAM), only that shortfall is
   freed from the active DiT before the downstream `VAEDecode` runs; on GPUs

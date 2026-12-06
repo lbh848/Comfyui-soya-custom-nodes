@@ -1,5 +1,7 @@
-"""CPU face observations from Anima's linear x0 preview, with no extra steps."""
+"""GPU-preferred (with CPU fallback) face observations from linear x0 previews."""
+from contextlib import nullcontext
 import itertools
+import logging
 import math
 import os
 import threading
@@ -16,13 +18,91 @@ from PIL import Image
 from .soya_spatial_face_context import expand_face_box
 
 
+log = logging.getLogger("soya_face_tracking")
+
 TRACKED_REGION_MASKS = "soya_tracked_region_masks"
+_MIN_GPU_FREE_BYTES = 512 * 1024 ** 2
 _detector_lock = threading.RLock()
 _detector_cache = None
 
 
+def _select_detector_device() -> str:
+    """Use ComfyUI's active CUDA device when enough free VRAM is available, else CPU."""
+    if not torch.cuda.is_available():
+        return "cpu"
+    try:
+        import comfy.model_management as mm
+        device = mm.get_torch_device()
+        if getattr(device, "type", None) != "cuda" or mm.is_device_cpu(device):
+            return "cpu"
+        free_vram = mm.get_free_memory(device)
+        if free_vram < _MIN_GPU_FREE_BYTES:
+            return "cpu"
+        index = 0 if device.index is None else int(device.index)
+        return f"cuda:{index}"
+    except Exception:
+        return "cpu"
+
+
+def _move_detector_to_device(detector, device_str: str) -> None:
+    """Move a cached Ultralytics YOLO detector and reset its bound predictor."""
+    detector.predictor = None
+    detector.to(device_str)
+    inner = getattr(detector, "model", None)
+    if inner is not None and hasattr(inner, "to"):
+        inner.to(device_str)
+
+
+def release_detector_gpu() -> None:
+    """Return any GPU-resident face detector back to CPU and clear its predictor."""
+    global _detector_cache
+    with _detector_lock:
+        if _detector_cache is None:
+            return
+        stamp, detector, device_str = _detector_cache
+        if not str(device_str).startswith("cuda"):
+            return
+        try:
+            _move_detector_to_device(detector, "cpu")
+        except Exception as exc:
+            log.debug("[FACE_TRACK] Failed to offload detector to CPU: %s", exc)
+            _detector_cache = None
+            return
+        _detector_cache = (stamp, detector, "cpu")
+        log.debug("[FACE_TRACK] Offloaded GPU detector to CPU")
+
+
+def hook_memory_release() -> bool:
+    """Ensure ComfyUI memory cleanup also offloads the cached GPU face detector."""
+    try:
+        import comfy.model_management as mm
+    except ImportError:
+        return False
+    for name in ("unload_all_models", "soft_empty_cache"):
+        orig = getattr(mm, name, None)
+        if orig is None or getattr(orig, "_soya_face_tracking_hooked", False):
+            continue
+
+        def wrapped(*args, _orig=orig, _name=name, **kwargs):
+            if _name == "unload_all_models" or kwargs.get("force") or (args and args[0]):
+                release_detector_gpu()
+            return _orig(*args, **kwargs)
+
+        wrapped._soya_face_tracking_hooked = True
+        setattr(mm, name, wrapped)
+    return True
+
+
+def _pause_malloc_graph_ctx():
+    try:
+        import comfy.model_prefetch as mp
+        return mp.pause_malloc_graph()
+    except Exception:
+        return nullcontext()
+
+
 def _detect(image):
-    """Reuse only the CPU detector. Never download a model during sampling."""
+    """Run cached face_yolov8n detector on GPU when safe, falling back to CPU."""
     global _detector_cache
     import folder_paths
 
@@ -34,16 +114,60 @@ def _detect(image):
                 model_path = candidate
                 break
     stamp = (str(model_path), model_path.stat().st_mtime_ns)
-    with _detector_lock:
+    target_device = _select_detector_device()
+    if target_device.startswith("cuda"):
+        hook_memory_release()
+    with _detector_lock, _pause_malloc_graph_ctx():
         if _detector_cache is None or _detector_cache[0] != stamp:
             config_dir = Path(folder_paths.get_temp_directory()) / "soya_face_detector"
             config_dir.mkdir(parents=True, exist_ok=True)
             os.environ.setdefault("YOLO_CONFIG_DIR", str(config_dir))
             from ultralytics import YOLO
-            detector = YOLO(str(model_path)).to("cpu")
-            _detector_cache = stamp, detector
-            print(f"[FACE_TRACK] CPU detector loaded: {model_path}")
-        prediction = _detector_cache[1].predict(
+            detector = YOLO(str(model_path))
+            try:
+                _move_detector_to_device(detector, target_device)
+            except RuntimeError as exc:
+                if target_device == "cpu":
+                    raise
+                log.warning("[FACE_TRACK] GPU detector load failed (%s); falling back to CPU", exc)
+                target_device = "cpu"
+                _move_detector_to_device(detector, "cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            _detector_cache = (stamp, detector, target_device)
+            print(f"[FACE_TRACK] Detector loaded ({target_device}): {model_path}")
+        else:
+            _, detector, cached_device = _detector_cache
+            if cached_device != target_device:
+                try:
+                    _move_detector_to_device(detector, target_device)
+                    _detector_cache = (stamp, detector, target_device)
+                except RuntimeError as exc:
+                    if target_device == "cpu":
+                        raise
+                    log.warning("[FACE_TRACK] GPU detector move failed (%s); keeping CPU", exc)
+                    target_device = "cpu"
+                    _move_detector_to_device(detector, "cpu")
+                    _detector_cache = (stamp, detector, "cpu")
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+        if target_device.startswith("cuda"):
+            try:
+                prediction = detector.predict(
+                    image, device=target_device, imgsz=640, conf=0.25, verbose=False,
+                )[0]
+                return prediction.boxes.xyxy.cpu().numpy().tolist()
+            except RuntimeError as exc:
+                if not (isinstance(exc, torch.cuda.OutOfMemoryError) or "cuda" in str(exc).lower() or "out of memory" in str(exc).lower()):
+                    raise
+                log.warning("[FACE_TRACK] GPU face detection failed (%s); retrying on CPU", exc)
+                _move_detector_to_device(detector, "cpu")
+                _detector_cache = (stamp, detector, "cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+        prediction = detector.predict(
             image, device="cpu", imgsz=640, conf=0.25, verbose=False,
         )[0]
         return prediction.boxes.xyxy.cpu().numpy().tolist()

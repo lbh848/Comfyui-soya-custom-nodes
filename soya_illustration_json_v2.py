@@ -851,7 +851,9 @@ class SoyaMossSwapTextEncodeV2_mdsoya:
 
 def register_illustration_v2(class_mappings, display_mappings):
     from .soya_snapref_moss import SoyaMossSnapRefV2_mdsoya, hook_memory_release
+    from .soya_face_tracking import hook_memory_release as hook_face_tracking_release
     hook_memory_release()
+    hook_face_tracking_release()
     class_mappings["SoyaMossSnapRefV2_mdsoya"] = SoyaMossSnapRefV2_mdsoya
     display_mappings["SoyaMossSnapRefV2_mdsoya"] = "MOSS SnapRef V2 (Soya JSON)"
     from .soya_moss_i2i_reference import SoyaMossI2iReferenceV2_mdsoya

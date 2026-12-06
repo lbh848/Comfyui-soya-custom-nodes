@@ -1,5 +1,6 @@
 """Model memory phase boundaries that retain DynamicVRAM host weight caches."""
 
+from collections import OrderedDict
 from contextlib import contextmanager
 from functools import wraps
 import logging
@@ -10,12 +11,14 @@ AUTO_GUARD_HEADROOM_BYTES = 2 * 1024 ** 3
 AUTO_POST_SAMPLE_MIN_FREE_BYTES = 2560 * 1024 ** 2
 _DEFAULT_AUTO_PHASE_MARGIN_BYTES = 2560 * 1024 ** 2
 _AUTO_PHASE_MARGINS = {
-    "DiT": 4 * 1024 ** 3,
-    "text encoder": 3 * 1024 ** 3,
+    "DiT": 3 * 1024 ** 3,
+    "text encoder": 2560 * 1024 ** 2,
     "VAE": 2 * 1024 ** 3,
     "reference VAE": 2 * 1024 ** 3,
 }
 _SAMPLING_WRAPPER_KEY = "soya_sequential_offload"
+_OBSERVED_PEAK_VRAM_LIMIT = 64
+_OBSERVED_PEAK_VRAM: "OrderedDict[object, int]" = OrderedDict()
 
 
 class PhaseIO:
@@ -104,23 +107,60 @@ def _phase_margin_bytes(phase, capacity):
     return min(margin, capacity // 2)
 
 
+def _expected_vram_bytes(patcher):
+    """Estimate a patcher's working VRAM footprint using observed non-tight peaks when known."""
+    loaded = max(0, int(patcher.loaded_size()))
+    base_id = getattr(patcher, "clone_base_uuid", None)
+    if base_id is not None and base_id in _OBSERVED_PEAK_VRAM:
+        _OBSERVED_PEAK_VRAM.move_to_end(base_id)
+        observed = _OBSERVED_PEAK_VRAM[base_id]
+        if loaded > observed:
+            _OBSERVED_PEAK_VRAM[base_id] = loaded
+            observed = loaded
+        return observed
+    return max(loaded, int(patcher.model_size()))
+
+
+def _record_observed_peak_vram(patchers, device):
+    """Record actual resident VRAM for DynamicVRAM models after a non-tight phase completes."""
+    for patcher in patchers:
+        if patcher.load_device != device or not patcher.is_dynamic():
+            continue
+        base_id = getattr(patcher, "clone_base_uuid", None)
+        if base_id is None:
+            continue
+        resident = max(0, int(patcher.loaded_size()))
+        if resident <= 0:
+            continue
+        prev = _OBSERVED_PEAK_VRAM.get(base_id, 0)
+        _OBSERVED_PEAK_VRAM[base_id] = max(prev, resident)
+        _OBSERVED_PEAK_VRAM.move_to_end(base_id)
+        while len(_OBSERVED_PEAK_VRAM) > _OBSERVED_PEAK_VRAM_LIMIT:
+            _OBSERVED_PEAK_VRAM.popitem(last=False)
+
+
 def _unloaded_bytes(patchers, device):
     return sum(
-        max(0, patcher.model_size() - patcher.loaded_size())
+        max(0, _expected_vram_bytes(patcher) - patcher.loaded_size())
         for patcher in patchers
         if patcher.load_device == device
     )
 
 
-def _release_aux_gpu_caches(phase):
+def _release_aux_gpu_caches(phase, *, release_detector=False):
     """Release non-ModelPatcher GPU caches (such as SnapRef Moss K/V) outside DiT phases."""
-    if phase == "DiT":
-        return
-    try:
-        from . import soya_snapref_moss
-        soya_snapref_moss.release_cache()
-    except Exception:
-        pass
+    if phase != "DiT":
+        try:
+            from . import soya_snapref_moss
+            soya_snapref_moss.release_cache()
+        except Exception:
+            pass
+    if release_detector:
+        try:
+            from . import soya_face_tracking
+            soya_face_tracking.release_detector_gpu()
+        except Exception:
+            pass
 
 
 def _offload_models(models, device, phase, *, aimdo_enabled=True, memory_to_free=None):
@@ -260,6 +300,8 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
     offload_bytes = None
     active_needed = 0
     margin = 0
+    free_vram = 0
+    aux_released = False
     if enabled:
         should_offload = bool(inactive)
     else:
@@ -267,6 +309,18 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
         active_needed = _unloaded_bytes(active, device)
         margin = _phase_margin_bytes(phase, capacity)
         shortfall = (active_needed + margin) - free_vram
+        if shortfall > 0:
+            # Reclaim dead CUDA/PyTorch allocator pools before dropping
+            # auxiliary caches or evicting resident model weights from VRAM.
+            model_management.soft_empty_cache()
+            free_vram = model_management.get_free_memory(device)
+            shortfall = (active_needed + margin) - free_vram
+        if shortfall > 0 and phase != "DiT":
+            _release_aux_gpu_caches(phase)
+            aux_released = True
+            model_management.soft_empty_cache()
+            free_vram = model_management.get_free_memory(device)
+            shortfall = (active_needed + margin) - free_vram
         pressure = shortfall > 0
         should_offload = pressure and bool(inactive)
         offload_bytes = int(shortfall) if should_offload else 0
@@ -284,11 +338,12 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
     aimdo_control = None
     previous_headroom = None
     headroom_changed = False
+    freed_bytes = 0
     try:
-        if enabled or pressure:
-            _release_aux_gpu_caches(phase)
+        if enabled or (pressure and not aux_released):
+            _release_aux_gpu_caches(phase, release_detector=enabled)
         if should_offload:
-            _offload_models(
+            freed_bytes = _offload_models(
                 inactive, device, phase,
                 aimdo_enabled=aimdo_enabled,
                 memory_to_free=None if enabled else offload_bytes,
@@ -301,6 +356,10 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
             else:
                 if pressure:
                     post_offload_free = model_management.get_free_memory(device)
+                    if freed_bytes > 0:
+                        # AIMDO may retain freed VBAR pages in its reusable pool without
+                        # immediately increasing cudaMemGetInfo's free count.
+                        post_offload_free = max(post_offload_free, free_vram + freed_bytes)
                     inactive_remaining = sum(patcher.loaded_size() for patcher in inactive)
                     single_model_tight = (post_offload_free + inactive_remaining) < active_needed + margin
                 if single_model_tight:
@@ -321,6 +380,8 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
                 logging.info("[Soya:ModelMemory] %s: tracked VRAM budget %.1f MiB; headroom %.1f MiB",
                              phase, max(0, capacity - headroom) / (1024 ** 2), headroom / (1024 ** 2))
         yield
+        if not enabled and aimdo_enabled and not single_model_tight:
+            _record_observed_peak_vram(active, device)
         if release_after:
             # Only release after successful sampling: do not mask an inference
             # failure with another CUDA operation in a finally block.
@@ -329,6 +390,9 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
             if not should_release and auto_guard:
                 post_free_vram = model_management.get_free_memory(device)
                 min_post_free = min(AUTO_POST_SAMPLE_MIN_FREE_BYTES, capacity // 3)
+                if post_free_vram < min_post_free:
+                    model_management.soft_empty_cache()
+                    post_free_vram = model_management.get_free_memory(device)
                 if post_free_vram < min_post_free:
                     should_release = True
                     release_bytes = int(min_post_free - post_free_vram)
