@@ -11,6 +11,8 @@ import io
 import json
 import logging
 import math
+import os
+import posixpath
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -47,6 +49,27 @@ REUSABLE_BASES = frozenset({
     "CLIPSetLastLayer", "CLIPTextEncode",
 })
 SAGE_ATTENTION_BASES = frozenset({"PathchSageAttentionKJ", "CheckpointLoaderKJ"})
+
+
+def _normalize_model_choice(value):
+    return posixpath.normpath(str(value).replace("\\", "/"))
+
+
+def _resolve_model_choice(filename, available_choices):
+    """Match a model path across POSIX/Windows separators and return Comfy's exact choice."""
+    choices = list(available_choices)
+    if filename in choices:
+        return filename
+    target = _normalize_model_choice(filename)
+    for candidate in choices:
+        if isinstance(candidate, str) and _normalize_model_choice(candidate) == target:
+            return candidate
+    if os.name == "nt":
+        folded = target.casefold()
+        for candidate in choices:
+            if isinstance(candidate, str) and _normalize_model_choice(candidate).casefold() == folded:
+                return candidate
+    return None
 
 
 def _resolve_sage_attention_mode(mode, node_name):
@@ -997,9 +1020,10 @@ def register_illustration_v2(class_mappings, display_mappings):
                     filename = filename.strip()
                     schema = base_class().INPUT_TYPES()
                     declarations = {**schema.get("required", {}), **schema.get("optional", {})}
-                    if filename not in declarations[model["input"]][0]:
+                    matched_filename = _resolve_model_choice(filename, declarations[model["input"]][0])
+                    if matched_filename is None:
                         raise ValueError(f"Model {filename!r} from {model_key} is not available for {spec['base']}")
-                    resolved[model["input"]] = filename
+                    resolved[model["input"]] = matched_filename
                 if clip_device:
                     device_value = read_field(payload, clip_device["key"])
                     if device_value is not None:
