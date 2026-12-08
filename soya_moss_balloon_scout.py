@@ -9,10 +9,10 @@ This module solves the problem natively without touching pixels, without VAE
 decoding/re-encoding, and without attention biases:
   1. Run a single conditional-only (cfg=1.0) forward pass on Step 0 using a
      balloon-free prefix prompt, skipping the final DiT layers after the probe
-     window to read live per-character i2t attention silhouettes in ~0.5-0.7s.
-  2. Use the real character silhouettes to place each speech balloon in a clean,
-     non-colliding region of its panel near the actual speaker and compute the
-     exact geometric tail direction and relative speaker position.
+     window to read live per-occurrence i2t attention silhouettes in ~0.5-0.7s.
+  2. Use each speaker occurrence's exact attention silhouette to place every
+     speech balloon in a clean, non-colliding region near the actual speaker
+     and compute the exact geometric tail direction and relative position.
   3. Append all ``label == "text"`` items at the END of ``moss.items`` (keeping
      Qwen3.5-9B's causal prefix embeddings for summary/panels/characters
      bit-for-bit identical to the scout), encode once, and run normal MOSS
@@ -37,7 +37,7 @@ MOSS_SCOUT_CONTEXT_KEY = "soya_moss_balloon_scout_ctx"
 MOSS_SCOUT_POSITIVE_ATTACHMENT = "soya_moss_scout_positive"
 
 # Stop DiT computation right after the last scout probe layer (out of 42 layers).
-# Layers {14, 18, 22, 26, 30} produce clean per-character silhouettes while
+# Layers {14, 18, 22, 26, 30} produce clean per-occurrence silhouettes while
 # skipping blocks 31..41 (~26% of DiT compute).
 SCOUT_PROBE_LAYERS = frozenset({14, 18, 22, 26, 30})
 SCOUT_STOP_LAYER = max(SCOUT_PROBE_LAYERS)
@@ -57,7 +57,11 @@ _POS_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-_TAILED_BALLOONS = frozenset({"oval", "shout", "whisper", "wavy", "jagged", "rough"})
+# Match manga_page_vocabulary._TAILED_BALLOONS plus legacy aliases.
+_TAILED_BALLOONS = frozenset({
+    "oval", "angular", "trembling", "shout", "explicit", "soft",
+    "whisper", "wavy", "jagged", "rough",
+})
 
 _HAIR_COLORS = (
     "white hair", "silver hair", "blonde hair", "gold hair", "golden hair",
@@ -114,20 +118,28 @@ def should_run_balloon_scout(payload: Any) -> bool:
     return False
 
 
-def build_scout_layout(layout: dict) -> dict:
-    """Return a copy of ``layout`` with all ``label == 'text'`` items removed.
+def build_scout_layout(layout: dict) -> tuple[dict, dict[int, int]]:
+    """Return ``(scout_layout, orig_char_item_indices)`` with ``label == 'text'`` items removed.
 
     Non-text items stay in their exact original order so the serialized scout
     prompt forms an exact causal prefix of the Pass-2 prompt when text items
-    are appended at the end.
+    are appended at the end. ``orig_char_item_indices`` maps each character
+    item's index in ``scout_layout['items']`` back to its original index in
+    ``layout['items']``.
     """
     out = copy.deepcopy(layout)
     items = out.get("items") if isinstance(out.get("items"), list) else []
-    out["items"] = [
-        item for item in items
-        if not (isinstance(item, dict) and str(item.get("label") or "").strip().lower() == "text")
-    ]
-    return out
+    kept: list[dict] = []
+    orig_char_item_indices: dict[int, int] = {}
+    for orig_idx, item in enumerate(items):
+        if isinstance(item, dict) and str(item.get("label") or "").strip().lower() == "text":
+            continue
+        new_idx = len(kept)
+        if isinstance(item, dict) and str(item.get("label") or "").strip().lower() == "character":
+            orig_char_item_indices[new_idx] = orig_idx
+        kept.append(item)
+    out["items"] = kept
+    return out, orig_char_item_indices
 
 
 def _norm_xyxy_to_centered_yxyx(
@@ -188,15 +200,184 @@ def _extract_visual_descriptor_from_caption(caption: str) -> str:
     return f"the {gender}"
 
 
-def _locate_panel_characters(
-    weights_np: np.ndarray,
-    char_names: Sequence[str],
+def _largest_component_mask(bw: np.ndarray, weights_hw: np.ndarray) -> np.ndarray:
+    """Return a boolean mask of the highest-mass 8-connected component in ``bw``."""
+    if not bool(bw.any()):
+        return bw
+    try:
+        import cv2
+        n_lbl, lbls = cv2.connectedComponents(bw.astype(np.uint8), connectivity=8)
+        if n_lbl <= 2:
+            return bw
+        best_lbl = 1
+        best_mass = -1.0
+        for li in range(1, n_lbl):
+            m = lbls == li
+            mass = float(weights_hw[m].sum())
+            if mass > best_mass:
+                best_mass = mass
+                best_lbl = li
+        return lbls == best_lbl
+    except Exception:
+        # Pure-Python 8-connected fallback when OpenCV is unavailable.
+        H, W = bw.shape
+        visited = np.zeros((H, W), dtype=bool)
+        best_pts: list[tuple[int, int]] = []
+        best_mass = -1.0
+        ys, xs = np.nonzero(bw)
+        for sy, sx in zip(ys.tolist(), xs.tolist()):
+            if visited[sy, sx]:
+                continue
+            stack = [(sy, sx)]
+            visited[sy, sx] = True
+            pts: list[tuple[int, int]] = []
+            mass = 0.0
+            while stack:
+                cy, cx = stack.pop()
+                pts.append((cy, cx))
+                mass += float(weights_hw[cy, cx])
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        if dy == 0 and dx == 0:
+                            continue
+                        ny, nx = cy + dy, cx + dx
+                        if 0 <= ny < H and 0 <= nx < W and bw[ny, nx] and not visited[ny, nx]:
+                            visited[ny, nx] = True
+                            stack.append((ny, nx))
+            if mass > best_mass:
+                best_mass = mass
+                best_pts = pts
+        out = np.zeros((H, W), dtype=bool)
+        for py, px in best_pts:
+            out[py, px] = True
+        return out
+
+
+def _extract_character_geometry(
+    ch_map: np.ndarray,
+    panel_bbox: Sequence[float],
+    channel_idx: int,
+) -> Optional[dict[str, Any]]:
+    """Extract head centroid, head bbox, and body bbox from a single silhouette map."""
+    H, W = ch_map.shape
+    px0, py0, px1, py1 = (float(v) for v in panel_bbox)
+    peak = float(ch_map.max())
+    if peak < 0.14:
+        return None
+    thresh = max(0.22, peak * 0.48)
+    bw = ch_map >= thresh
+    if int(bw.sum()) < 2:
+        bw = ch_map >= peak * 0.35
+    if not bool(bw.any()):
+        return None
+
+    # Keep only the dominant connected component so an inset spill or stray speck
+    # cannot pull head coordinates away from the character's main body.
+    comp = _largest_component_mask(bw, ch_map)
+    ys, xs = np.nonzero(comp)
+    if len(ys) == 0:
+        return None
+
+    # Top 28% of the component corresponds reliably to the head/face.
+    y_cut = float(np.percentile(ys, 28))
+    head_sel = ys <= max(y_cut, float(ys.min()) + 1.0)
+    hx_pts = xs[head_sel]
+    hy_pts = ys[head_sel]
+    h_vals = ch_map[hy_pts, hx_pts]
+    h_weights = np.maximum(1e-4, h_vals ** 2)
+    head_cx = float((hx_pts * h_weights).sum() / h_weights.sum() + 0.5) / float(W)
+    head_cy = float((hy_pts * h_weights).sum() / h_weights.sum() + 0.5) / float(H)
+
+    h_core = h_vals >= max(thresh, float(h_vals.max()) * 0.65)
+    cx_pts = hx_pts[h_core] if int(h_core.sum()) >= 2 else hx_pts
+    cy_pts = hy_pts[h_core] if int(h_core.sum()) >= 2 else hy_pts
+    hx0 = max(px0, (float(np.percentile(cx_pts, 8)) - 0.5) / float(W))
+    hx1 = min(px1, (float(np.percentile(cx_pts, 92)) + 1.5) / float(W))
+    hy0 = max(py0, (float(cy_pts.min()) - 0.5) / float(H))
+    hy1 = min(py1, (float(cy_pts.max()) + 1.5) / float(H))
+    hh = max(0.03, hy1 - hy0)
+    hy0_crown = max(py0, hy0 - hh * 0.25)
+
+    return {
+        "channel": channel_idx,
+        "head_cx": head_cx,
+        "head_cy": head_cy,
+        "head_box": [hx0, hy0_crown, hx1, hy1],
+        "body_box": [
+            float(xs.min()) / float(W),
+            float(ys.min()) / float(H),
+            float(xs.max() + 1) / float(W),
+            float(ys.max() + 1) / float(H),
+        ],
+        "mass": float(ch_map[comp].sum()),
+    }
+
+
+def _assign_relative_positions(
+    located: dict[Any, dict[str, Any]],
+    panel_bbox: Sequence[float],
+    *,
+    speaker_key: Any = None,
+    local_y_band: bool = False,
+) -> None:
+    """Assign natural left/center/right descriptors to located characters."""
+    for info in located.values():
+        info["rel_pos"] = ""
+    if len(located) < 2:
+        return
+
+    items_list = list(located.items())
+    if local_y_band and speaker_key in located:
+        # On unstructured multi-panel pages, only compare against characters in the
+        # same horizontal visual band as the speaker (not characters in another panel).
+        scy = float(located[speaker_key]["head_cy"])
+        items_list = [
+            kv for kv in items_list
+            if abs(float(kv[1]["head_cy"]) - scy) <= 0.28
+        ]
+        if len(items_list) < 2:
+            return
+
+    px0, _, px1, _ = (float(v) for v in panel_bbox)
+    pw = max(1e-4, px1 - px0)
+    ordered = sorted(items_list, key=lambda kv: kv[1]["head_cx"])
+    xs_sorted = [info["head_cx"] for _, info in ordered]
+    x_spread = (xs_sorted[-1] - xs_sorted[0]) / pw
+    n_loc = len(ordered)
+    if x_spread >= 0.14:
+        if n_loc == 2:
+            ordered[0][1]["rel_pos"] = "on the left"
+            ordered[1][1]["rel_pos"] = "on the right"
+        elif n_loc == 3:
+            ordered[0][1]["rel_pos"] = "on the left"
+            ordered[1][1]["rel_pos"] = "in the center"
+            ordered[2][1]["rel_pos"] = "on the right"
+        else:
+            for rank, (_, info) in enumerate(ordered):
+                if rank == 0:
+                    info["rel_pos"] = "on the far left"
+                elif rank == n_loc - 1:
+                    info["rel_pos"] = "on the far right"
+                else:
+                    rel_x = (info["head_cx"] - px0) / pw
+                    info["rel_pos"] = (
+                        "on the left" if rel_x < 0.38
+                        else ("on the right" if rel_x > 0.62 else "in the center")
+                    )
+    else:
+        ordered_y = sorted(items_list, key=lambda kv: kv[1]["head_cy"])
+        ordered_y[0][1]["rel_pos"] = "at the top"
+        ordered_y[-1][1]["rel_pos"] = "at the bottom"
+        for _, info in ordered_y[1:-1]:
+            info["rel_pos"] = "in the center"
+
+
+def _panel_valid_mask(
+    H: int,
+    W: int,
     panel_bbox: Sequence[float],
     excluded_boxes: Sequence[Sequence[float]],
-    visible_names: Sequence[str],
-) -> dict[str, dict[str, Any]]:
-    """Locate head anchor, head bbox, and silhouette stats per character in a panel."""
-    num_chars, H, W = weights_np.shape
+) -> np.ndarray:
     px0, py0, px1, py1 = (float(v) for v in panel_bbox)
     gy_n = (np.arange(H, dtype=np.float32) + 0.5)[:, None] / float(H)
     gx_n = (np.arange(W, dtype=np.float32) + 0.5)[None, :] / float(W)
@@ -205,7 +386,53 @@ def _locate_panel_characters(
         if len(box) == 4:
             ex0, ey0, ex1, ey1 = (float(v) for v in box)
             valid &= ~((gx_n >= ex0) & (gx_n <= ex1) & (gy_n >= ey0) & (gy_n <= ey1))
+    return valid
 
+
+def _locate_panel_characters_from_occurrences(
+    occ_weights_np: np.ndarray,
+    occ_item_indices: Sequence[int],
+    panel_bbox: Sequence[float],
+    excluded_boxes: Sequence[Sequence[float]],
+    target_item_indices: Sequence[int],
+    *,
+    speaker_item_index: Optional[int],
+    local_y_band: bool = False,
+) -> dict[int, dict[str, Any]]:
+    """Locate characters using their exact per-item occurrence silhouette channels."""
+    num_occ, H, W = occ_weights_np.shape
+    valid = _panel_valid_mask(H, W, panel_bbox, excluded_boxes)
+    item_to_occ = {int(item_idx): occ_i for occ_i, item_idx in enumerate(occ_item_indices)}
+
+    located: dict[int, dict[str, Any]] = {}
+    for item_idx in target_item_indices:
+        occ_i = item_to_occ.get(int(item_idx))
+        if occ_i is None or occ_i >= num_occ:
+            continue
+        ch_map = np.where(valid, occ_weights_np[occ_i], 0.0)
+        geom = _extract_character_geometry(ch_map, panel_bbox, occ_i)
+        if geom is not None:
+            located[int(item_idx)] = geom
+
+    _assign_relative_positions(
+        located,
+        panel_bbox,
+        speaker_key=speaker_item_index,
+        local_y_band=local_y_band,
+    )
+    return located
+
+
+def _locate_panel_characters(
+    weights_np: np.ndarray,
+    char_names: Sequence[str],
+    panel_bbox: Sequence[float],
+    excluded_boxes: Sequence[Sequence[float]],
+    visible_names: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    """Fallback: locate characters per panel using merged per-name channels."""
+    num_chars, H, W = weights_np.shape
+    valid = _panel_valid_mask(H, W, panel_bbox, excluded_boxes)
     name_to_idx = {str(n).strip().casefold(): i for i, n in enumerate(char_names)}
     if visible_names:
         target_keys = []
@@ -224,89 +451,11 @@ def _locate_panel_characters(
         if c_idx >= num_chars:
             continue
         ch_map = np.where(valid, weights_np[c_idx], 0.0)
-        peak = float(ch_map.max())
-        if peak < 0.14:
-            continue
-        thresh = max(0.22, peak * 0.48)
-        ys, xs = np.nonzero(ch_map >= thresh)
-        if len(ys) < 2:
-            ys, xs = np.nonzero(ch_map >= peak * 0.35)
-        if len(ys) == 0:
-            continue
+        geom = _extract_character_geometry(ch_map, panel_bbox, c_idx)
+        if geom is not None:
+            located[key] = geom
 
-        # Top 28% of the character's silhouette corresponds reliably to head/face.
-        y_cut = float(np.percentile(ys, 28))
-        head_sel = ys <= max(y_cut, float(ys.min()) + 1.0)
-        hx_pts = xs[head_sel]
-        hy_pts = ys[head_sel]
-        h_vals = ch_map[hy_pts, hx_pts]
-        # Intensity-weighted centroid locks onto the true head peak instead of faint side halos.
-        h_weights = np.maximum(1e-4, h_vals ** 2)
-        head_cx = float((hx_pts * h_weights).sum() / h_weights.sum() + 0.5) / float(W)
-        head_cy = float((hy_pts * h_weights).sum() / h_weights.sum() + 0.5) / float(H)
-        # Core head bounds using top-intensity pixels (>= 65% of head peak).
-        h_core = h_vals >= max(thresh, float(h_vals.max()) * 0.65)
-        cx_pts = hx_pts[h_core] if int(h_core.sum()) >= 2 else hx_pts
-        cy_pts = hy_pts[h_core] if int(h_core.sum()) >= 2 else hy_pts
-        hx0 = max(px0, (float(np.percentile(cx_pts, 8)) - 0.5) / float(W))
-        hx1 = min(px1, (float(np.percentile(cx_pts, 92)) + 1.5) / float(W))
-        hy0 = max(py0, (float(cy_pts.min()) - 0.5) / float(H))
-        hy1 = min(py1, (float(cy_pts.max()) + 1.5) / float(H))
-        hh = max(0.03, hy1 - hy0)
-        hy0_crown = max(py0, hy0 - hh * 0.25)
-
-        located[key] = {
-            "channel": c_idx,
-            "head_cx": head_cx,
-            "head_cy": head_cy,
-            "head_box": [hx0, hy0_crown, hx1, hy1],
-            "body_box": [
-                float(xs.min()) / float(W),
-                float(ys.min()) / float(H),
-                float(xs.max() + 1) / float(W),
-                float(ys.max() + 1) / float(H),
-            ],
-            "mass": float(ch_map[ch_map >= thresh].sum()),
-        }
-
-    # Assign panel-local relative horizontal position descriptors from real scout order.
-    if len(located) >= 2:
-        ordered = sorted(located.items(), key=lambda kv: kv[1]["head_cx"])
-        pw = max(1e-4, px1 - px0)
-        xs_sorted = [info["head_cx"] for _, info in ordered]
-        x_spread = (xs_sorted[-1] - xs_sorted[0]) / pw
-        n_loc = len(ordered)
-        if x_spread >= 0.14:
-            if n_loc == 2:
-                ordered[0][1]["rel_pos"] = "on the left"
-                ordered[1][1]["rel_pos"] = "on the right"
-            elif n_loc == 3:
-                ordered[0][1]["rel_pos"] = "on the left"
-                ordered[1][1]["rel_pos"] = "in the center"
-                ordered[2][1]["rel_pos"] = "on the right"
-            else:
-                for rank, (_, info) in enumerate(ordered):
-                    if rank == 0:
-                        info["rel_pos"] = "on the far left"
-                    elif rank == n_loc - 1:
-                        info["rel_pos"] = "on the far right"
-                    else:
-                        rel_x = (info["head_cx"] - px0) / pw
-                        info["rel_pos"] = (
-                            "on the left" if rel_x < 0.38
-                            else ("on the right" if rel_x > 0.62 else "in the center")
-                        )
-        else:
-            # Stacked vertically inside the panel.
-            ordered_y = sorted(located.items(), key=lambda kv: kv[1]["head_cy"])
-            ordered_y[0][1]["rel_pos"] = "at the top"
-            ordered_y[-1][1]["rel_pos"] = "at the bottom"
-            for _, info in ordered_y[1:-1]:
-                info["rel_pos"] = "in the center"
-    else:
-        for info in located.values():
-            info["rel_pos"] = ""
-
+    _assign_relative_positions(located, panel_bbox)
     return located
 
 
@@ -351,11 +500,12 @@ def _choose_balloon_box(
     *,
     weights_np: np.ndarray,
     panel_bbox: Sequence[float],
+    panel_shape: str,
     excluded_boxes: Sequence[Sequence[float]],
     placed_boxes: Sequence[Sequence[float]],
     orig_box: Sequence[float],
-    panel_chars: dict[str, dict[str, Any]],
-    speaker_key: str,
+    panel_chars: dict[Any, dict[str, Any]],
+    speaker_key: Any,
     wants_tail: bool,
     prev_balloon_center: Optional[tuple[float, float]],
 ) -> list[float]:
@@ -364,6 +514,7 @@ def _choose_balloon_box(
     px0, py0, px1, py1 = (float(v) for v in panel_bbox)
     pw = max(0.05, px1 - px0)
     ph = max(0.05, py1 - py0)
+    is_fullpage_free = panel_shape in {"borderless", "unstructured"}
 
     orig_bw = max(0.06, float(orig_box[2]) - float(orig_box[0]))
     orig_bh = max(0.04, float(orig_box[3]) - float(orig_box[1]))
@@ -380,45 +531,46 @@ def _choose_balloon_box(
     max_bh = max(0.04, inner_y1 - inner_y0)
 
     # Build silhouette & face penalty field on the latent grid (H, W).
-    # In a balloon-free scout, standing characters naturally reach near the top edge
-    # of the panel; MOSS shifts them smoothly down by ~3-5% when a balloon is placed
-    # in the top headroom band. Penalize covering character bodies/faces strongly,
-    # while keeping the upper headroom strip lightly weighted so balloons never drop
-    # onto a character's chest or stomach just to dodge a high hair crown.
     occ_all = np.clip(weights_np.sum(axis=0), 0.0, 1.0).astype(np.float32)
-    gy_norm = ((np.arange(H, dtype=np.float32) + 0.5) / float(H))[:, None]
-    headroom_cut = py0 + ph * 0.24
-    # Smooth ramp: 0.25x occupancy weight at very top edge -> 1.0x below headroom strip.
-    headroom_scale = np.clip(0.25 + 0.75 * ((gy_norm - py0) / max(1e-4, headroom_cut - py0)), 0.25, 1.0).astype(np.float32)
-    pen_field = occ_all * headroom_scale
+    if is_fullpage_free:
+        # Full-page borderless/unstructured scenes contain characters in lower panels
+        # or insets near y=0; do NOT discount top-of-page occupancy.
+        pen_field = occ_all.copy()
+    else:
+        # In bounded panels, standing figures in a balloon-free scout rise near the top
+        # edge; MOSS shifts them smoothly down by ~3-5% when a top-strip balloon is placed.
+        gy_norm = ((np.arange(H, dtype=np.float32) + 0.5) / float(H))[:, None]
+        headroom_cut = py0 + ph * 0.24
+        headroom_scale = np.clip(
+            0.25 + 0.75 * ((gy_norm - py0) / max(1e-4, headroom_cut - py0)),
+            0.25,
+            1.0,
+        ).astype(np.float32)
+        pen_field = occ_all * headroom_scale
 
-    spk_info = panel_chars.get(speaker_key) if (wants_tail and speaker_key) else None
+    spk_info = panel_chars.get(speaker_key) if (wants_tail and speaker_key is not None) else None
     other_infos = [
         info for key, info in panel_chars.items()
-        if (not spk_info) or (key != speaker_key)
+        if (spk_info is None) or (key != speaker_key)
     ]
 
-    # Extra penalty for overlapping non-speakers' bodies/heads so balloons stay over their own speaker.
     if spk_info is not None:
         spk_ch = int(spk_info["channel"])
         other_occ = np.clip(occ_all - weights_np[spk_ch], 0.0, 1.0)
-        pen_field += other_occ * 1.4
+        pen_field += other_occ * (1.8 if is_fullpage_free else 1.4)
 
     for key, info in panel_chars.items():
         hx0, hy0, hx1, hy1 = info["head_box"]
         ix0 = max(0, min(W - 1, int(math.floor(hx0 * W))))
         ix1 = max(ix0 + 1, min(W, int(math.ceil(hx1 * W))))
-        # Mild crown penalty nudges the balloon sideways into adjacent open sky pockets
-        # without pushing balloons down onto the torso.
+        is_spk = spk_info is not None and key == speaker_key
         iy0_crown = max(0, min(H - 1, int(math.floor(hy0 * H))))
         iy1_all = max(iy0_crown + 1, min(H, int(math.ceil(hy1 * H))))
-        pen_field[iy0_crown:iy1_all, ix0:ix1] += 0.35 if (spk_info is not None and key == speaker_key) else 1.2
-        # Stronger protection on the lower face core (eyes/mouth).
+        pen_field[iy0_crown:iy1_all, ix0:ix1] += (0.8 if is_fullpage_free else 0.35) if is_spk else 1.4
         face_y0 = max(hy0, hy0 + (hy1 - hy0) * 0.35)
         iy0 = max(0, min(H - 1, int(math.floor(face_y0 * H))))
         iy1 = max(iy0 + 1, min(H, int(math.ceil(hy1 * H))))
-        face_w = 1.4 if (spk_info is not None and key == speaker_key) else 1.8
-        pen_field[iy0:iy1, ix0:ix1] += face_w
+        pen_field[iy0:iy1, ix0:ix1] += 1.6 if is_spk else 2.0
 
     # Hard block mask for excluded inset panels and already-placed balloons.
     blocked = np.zeros((H, W), dtype=np.float32)
@@ -426,7 +578,6 @@ def _choose_balloon_box(
         if len(box) != 4:
             continue
         bx0, by0, bx1, by1 = (float(v) for v in box)
-        # Small spacing buffer between adjacent balloons / insets.
         buf_x, buf_y = 0.012, 0.012
         ix0 = max(0, min(W, int(math.floor((bx0 - buf_x) * W))))
         ix1 = max(0, min(W, int(math.ceil((bx1 + buf_x) * W))))
@@ -439,15 +590,19 @@ def _choose_balloon_box(
     sat_occ = _box_integral(occ_all)
     sat_blk = _box_integral(blocked)
 
-    # Try original balloon size plus a slightly tighter 2-line wrap when wide in multi-char shots.
     size_candidates: list[tuple[float, float, float]] = [
         (min(orig_bw, max_bw), min(orig_bh, max_bh), 0.0),
     ]
     if len(panel_chars) >= 2 and orig_bw > pw * 0.34:
-        narrow_bw = min(max_bw, max(pw * 0.28, orig_bw * 0.84))
-        narrow_bh = min(max_bh, max(orig_bh * 0.92, min(ph * 0.28, orig_bh * 1.02)))
+        narrow_bw = min(max_bw, max(pw * 0.24, orig_bw * 0.84))
+        narrow_bh = min(max_bh, max(orig_bh * 0.92, min(ph * 0.28, orig_bh * 1.04)))
         if narrow_bw < orig_bw - 0.015:
             size_candidates.append((narrow_bw, narrow_bh, 0.05))
+    if is_fullpage_free and orig_bw > 0.30:
+        compact_bw = min(max_bw, max(0.22, orig_bw * 0.72))
+        compact_bh = min(max_bh, max(orig_bh * 1.12, 0.09))
+        if compact_bw < orig_bw - 0.02:
+            size_candidates.append((compact_bw, compact_bh, 0.08))
 
     best_score = float("inf")
     best_box = list(orig_box)
@@ -482,21 +637,20 @@ def _choose_balloon_box(
         cx_g = x0_g + actual_bw * 0.5
         cy_g = y0_g + actual_bh * 0.5
 
-        # Heavy overlap weight + hard rejection of excluded/already-placed collisions.
         cost = pen_grid * 3.8 + np.where(blk_grid > 0.001, 50.0 + blk_grid * 100.0, 0.0) + size_bias
 
         if spk_info is not None:
             scx = float(spk_info["head_cx"])
             scy = float(spk_info["head_cy"])
-            # Nearest point on each candidate balloon rectangle to the speaker's head.
+            spk_hy0 = float(spk_info["head_box"][1])
             nx = np.clip(scx, x0_g, x1_g)
             ny = np.clip(scy, y0_g, y1_g)
             d_spk = np.hypot(scx - nx, scy - ny)
 
             # Sweet spot: close enough for a clean short tail.
-            cost = cost + np.maximum(0.0, d_spk - 0.10) * 4.5 + np.maximum(0.0, d_spk - 0.22) * 6.0
+            cost = cost + np.maximum(0.0, d_spk - 0.09) * 5.0 + np.maximum(0.0, d_spk - 0.20) * 8.0
 
-            # Strongly discourage placing a balloon BELOW the speaker's face over a body/torso.
+            # Strongly discourage placing a balloon below the speaker's face over a body/torso.
             below_head = y0_g > (scy + 0.02)
             cost = cost + np.where(below_head & (occ_grid > 0.20), 4.5 + occ_grid * 4.0, 0.0)
             cost = cost + np.where(below_head, 1.4, 0.0)
@@ -513,27 +667,29 @@ def _choose_balloon_box(
                     d_o = np.hypot(ox - onx, oy - ony)
                     min_d_other = np.minimum(min_d_other, d_o)
 
-                    # Straddling penalty: balloon horizontally covers a nearby non-speaker head.
                     over_other_x = (x0_g <= ox) & (ox <= x1_g) & (d_o < 0.18)
                     cost = cost + np.where(over_other_x, 2.4, 0.0)
 
-                    # Corridor blocker penalty: non-speaker head sits along tail segment.
                     d_seg = _point_to_segment_dist_grid(ox, oy, nx, ny, scx, scy)
                     if math.hypot(ox - scx, oy - scy) > 0.09:
                         cost = cost + np.maximum(0.0, 0.085 - d_seg) * 22.0
 
                 cost = cost + np.maximum(0.0, (d_spk + 0.065) - min_d_other) * 5.5
 
-            # Prefer the upper manga speech-balloon zone of the panel.
-            rel_y = np.clip((y0_g - py0) / ph, 0.0, 1.0)
-            cost = cost + rel_y * 2.2
+            if is_fullpage_free:
+                # Anchor vertically near the speaker's own head/headroom instead of page y=0.
+                ideal_cy = max(inner_y0 + actual_bh * 0.5, spk_hy0 - actual_bh * 0.20)
+                cost = cost + np.abs(cy_g - ideal_cy) * 2.2
+            else:
+                # Bounded panel: prefer the upper manga speech-balloon band of the panel.
+                rel_y = np.clip((y0_g - py0) / ph, 0.0, 1.0)
+                cost = cost + rel_y * 2.2
         else:
-            # Narration / offscreen / unlocated speaker: avoid characters, stay near original spot.
             cost = cost + np.hypot(cx_g - orig_cx, cy_g - orig_cy) * 1.4
 
-        # Preserve top-to-bottom / left-to-right reading order for multi-balloon panels.
-        if prev_balloon_center is not None:
-            prev_cx, prev_cy = prev_balloon_center
+        # Preserve top-to-bottom reading order for multi-balloon bounded panels.
+        if prev_balloon_center is not None and not is_fullpage_free:
+            _, prev_cy = prev_balloon_center
             above_prev = np.maximum(0.0, (prev_cy - 0.02) - cy_g)
             cost = cost + above_prev * 3.5
 
@@ -563,9 +719,9 @@ def _compute_tail_direction(
     bcx = (bx0 + bx1) * 0.5
     bcy = (by0 + by1) * 0.5
 
-    # When the speaker's head overlaps the top-strip balloon in the balloon-free scout,
-    # Pass 2 shifts the standing figure slightly downward below the balloon; use body center
-    # to disambiguate vertical direction rather than returning a spurious horizontal 'left'/'right'.
+    # When the speaker's head overlaps a top-strip balloon in the balloon-free scout,
+    # Pass 2 shifts the standing figure slightly downward below the balloon; use body
+    # center to disambiguate vertical direction rather than emitting a spurious horizontal tail.
     effective_cy = speaker_cy
     if (bx0 - 0.02) <= speaker_cx <= (bx1 + 0.02) and (by0 - 0.02) <= speaker_cy <= (by1 + 0.02):
         if body_box is not None and len(body_box) == 4:
@@ -613,8 +769,7 @@ def _rewrite_balloon_tail_caption(
         full_target = base_target
 
     cleaned = _TAIL_CLAUSE_RE.sub("", text).rstrip()
-    ends_period = cleaned.endswith(".")
-    if ends_period:
+    if cleaned.endswith("."):
         cleaned = cleaned[:-1].rstrip()
 
     target_suffix = f" toward {full_target}" if full_target else ""
@@ -628,11 +783,78 @@ def _rewrite_balloon_tail_caption(
     return cleaned + clause + "."
 
 
+def _resolve_panel_character_item_indices(
+    items: Sequence[Any],
+    text_orig_idx: int,
+    speaker_key: str,
+    explicit_speaker_item_index: Optional[int],
+    panel_shape: str,
+    all_char_item_indices: Sequence[int],
+) -> tuple[Optional[int], list[int]]:
+    """Resolve ``(speaker_item_index, panel_char_item_indices)`` from ``items``."""
+    valid_char_set = set(int(i) for i in all_char_item_indices)
+    speaker_item_idx: Optional[int] = None
+    if isinstance(explicit_speaker_item_index, int) and explicit_speaker_item_index in valid_char_set:
+        speaker_item_idx = int(explicit_speaker_item_index)
+    elif speaker_key:
+        # Closest preceding character item matching speaker name (panel items always
+        # precede their panel's text items in MOSS documents).
+        for idx in range(min(text_orig_idx, len(items)) - 1, -1, -1):
+            it = items[idx]
+            if (
+                idx in valid_char_set
+                and isinstance(it, dict)
+                and str(it.get("label") or "").strip().lower() == "character"
+                and str(it.get("name") or "").strip().casefold() == speaker_key
+            ):
+                speaker_item_idx = idx
+                break
+        if speaker_item_idx is None:
+            for idx in all_char_item_indices:
+                it = items[idx] if 0 <= idx < len(items) else None
+                if (
+                    isinstance(it, dict)
+                    and str(it.get("name") or "").strip().casefold() == speaker_key
+                ):
+                    speaker_item_idx = int(idx)
+                    break
+
+    if panel_shape == "unstructured":
+        return speaker_item_idx, [int(i) for i in all_char_item_indices]
+
+    # For structured panels, collect the character items in the same panel group
+    # (between the preceding object/panel item and the next object/panel item).
+    start = 0
+    for idx in range(min(text_orig_idx, len(items)) - 1, -1, -1):
+        it = items[idx]
+        if isinstance(it, dict) and str(it.get("label") or "").strip().lower() == "object":
+            start = idx + 1
+            break
+    end = len(items)
+    for idx in range(min(text_orig_idx, len(items)), len(items)):
+        it = items[idx]
+        if isinstance(it, dict) and str(it.get("label") or "").strip().lower() == "object":
+            end = idx
+            break
+    panel_indices = [
+        idx for idx in range(start, end)
+        if idx in valid_char_set
+    ]
+    if speaker_item_idx is not None and speaker_item_idx not in panel_indices:
+        panel_indices.append(speaker_item_idx)
+    if not panel_indices:
+        panel_indices = [int(i) for i in all_char_item_indices]
+    return speaker_item_idx, panel_indices
+
+
 def plan_balloons_from_silhouettes(
     layout: dict,
     dialogue_meta: Sequence[dict],
     weights_chw: torch.Tensor,
     char_names: Sequence[str],
+    *,
+    occ_weights_mhw: Optional[torch.Tensor] = None,
+    occ_item_indices: Optional[Sequence[int]] = None,
 ) -> tuple[dict, dict[int, int], list[dict]]:
     """Place balloons and rewrite tails from 1-step attention silhouettes.
 
@@ -640,9 +862,9 @@ def plan_balloons_from_silhouettes(
       - ``pass2_layout`` has all non-text items first (identical causal prefix
         to ``build_scout_layout``) followed by the updated ``label == 'text'``
         items at the end.
-      - ``orig_text_source_indices`` maps each Pass-2 text item back to its
-        original index in ``layout['items']`` so ``soya_text_positions`` stays
-        aligned with downstream manga text rendering.
+      - ``orig_text_source_indices`` maps each Pass-2 text item index back to
+        its original index in ``layout['items']`` so ``soya_text_positions``
+        stays aligned with downstream manga text rendering.
     """
     out = copy.deepcopy(layout)
     items = out.get("items") if isinstance(out.get("items"), list) else []
@@ -654,17 +876,33 @@ def plan_balloons_from_silhouettes(
         img_w, img_h = 1024.0, 1024.0
 
     weights_np = weights_chw.detach().to(device="cpu", dtype=torch.float32).numpy()
+    use_occurrences = (
+        occ_weights_mhw is not None
+        and torch.is_tensor(occ_weights_mhw)
+        and occ_weights_mhw.ndim == 3
+        and occ_item_indices is not None
+        and len(occ_item_indices) == int(occ_weights_mhw.shape[0])
+        and len(occ_item_indices) > 0
+    )
+    occ_weights_np = (
+        occ_weights_mhw.detach().to(device="cpu", dtype=torch.float32).numpy()
+        if use_occurrences else None
+    )
+    occ_indices_list = [int(v) for v in (occ_item_indices or ())] if use_occurrences else []
 
-    # Build fallback visual descriptors for each character from their character caption.
-    char_visuals: dict[str, str] = {}
-    for item in items:
+    # Build fallback visual descriptors per character item index and per name.
+    char_visuals_by_idx: dict[int, str] = {}
+    char_visuals_by_name: dict[str, str] = {}
+    for idx, item in enumerate(items):
         if not isinstance(item, dict):
             continue
         if str(item.get("label") or "").strip().lower() != "character":
             continue
+        desc = _extract_visual_descriptor_from_caption(item.get("caption") or "")
+        char_visuals_by_idx[idx] = desc
         name_key = str(item.get("name") or "").strip().casefold()
-        if name_key and name_key not in char_visuals:
-            char_visuals[name_key] = _extract_visual_descriptor_from_caption(item.get("caption") or "")
+        if name_key and name_key not in char_visuals_by_name:
+            char_visuals_by_name[name_key] = desc
 
     meta_by_item_idx: dict[int, dict] = {}
     meta_by_text_idx: dict[int, dict] = {}
@@ -687,7 +925,6 @@ def plan_balloons_from_silhouettes(
             non_text_items.append(item)
 
     placed_by_panel: dict[tuple[float, float, float, float], list[list[float]]] = {}
-    panel_chars_cache: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
     debug_summary: list[dict] = []
     updated_text_items: list[dict] = []
     orig_source_indices: dict[int, int] = {}
@@ -715,6 +952,7 @@ def plan_balloons_from_silhouettes(
             if isinstance(raw_pbox, (list, tuple)) and len(raw_pbox) == 4
             else [0.0, 0.0, 1.0, 1.0]
         )
+        panel_shape = str(meta.get("panel_shape") or "regular").strip().lower()
         excluded_boxes = [
             [float(v) for v in ex]
             for ex in (meta.get("excluded_boxes") or ())
@@ -727,17 +965,12 @@ def plan_balloons_from_silhouettes(
         balloon = str(meta.get("balloon") or "oval").strip().lower()
         orig_tail = str(meta.get("tail") or "none").strip().lower()
         wants_tail = bool(speaker_key) and speaker_visible and balloon != "narration" and orig_tail != "none"
+        explicit_spk_idx = meta.get("speaker_item_index") if isinstance(meta.get("speaker_item_index"), int) else None
 
         panel_key = (
             round(panel_bbox[0], 4), round(panel_bbox[1], 4),
             round(panel_bbox[2], 4), round(panel_bbox[3], 4),
         )
-        cache_key = (panel_key, tuple(n.casefold() for n in visible_names))
-        if cache_key not in panel_chars_cache:
-            panel_chars_cache[cache_key] = _locate_panel_characters(
-                weights_np, char_names, panel_bbox, excluded_boxes, visible_names,
-            )
-        panel_chars = panel_chars_cache[cache_key]
         prior_boxes = placed_by_panel.setdefault(panel_key, [])
         prev_center = (
             ((prior_boxes[-1][0] + prior_boxes[-1][2]) * 0.5,
@@ -745,9 +978,39 @@ def plan_balloons_from_silhouettes(
             if prior_boxes else None
         )
 
-        # If we wanted a tail but couldn't locate the speaker in this panel's silhouettes,
-        # keep the original box/caption untouched rather than guessing.
-        if wants_tail and speaker_key not in panel_chars:
+        # Prefer exact per-occurrence silhouettes so repeated characters across panels
+        # or overlapping insets never interfere with each other.
+        active_weights_np = weights_np
+        active_speaker_key: Any = speaker_key
+        speaker_visual = char_visuals_by_name.get(speaker_key, "")
+        if use_occurrences and occ_weights_np is not None:
+            spk_item_idx, panel_item_indices = _resolve_panel_character_item_indices(
+                items,
+                orig_idx,
+                speaker_key,
+                explicit_spk_idx,
+                panel_shape,
+                occ_indices_list,
+            )
+            panel_chars: dict[Any, dict[str, Any]] = _locate_panel_characters_from_occurrences(
+                occ_weights_np,
+                occ_indices_list,
+                panel_bbox,
+                excluded_boxes,
+                panel_item_indices,
+                speaker_item_index=spk_item_idx,
+                local_y_band=(panel_shape == "unstructured"),
+            )
+            active_weights_np = occ_weights_np
+            active_speaker_key = spk_item_idx
+            if spk_item_idx is not None and spk_item_idx in char_visuals_by_idx:
+                speaker_visual = char_visuals_by_idx[spk_item_idx]
+        else:
+            panel_chars = _locate_panel_characters(
+                weights_np, char_names, panel_bbox, excluded_boxes, visible_names,
+            )
+
+        if wants_tail and (active_speaker_key is None or active_speaker_key not in panel_chars):
             prior_boxes.append(orig_box)
             updated_text_items.append(item)
             debug_summary.append({
@@ -758,13 +1021,14 @@ def plan_balloons_from_silhouettes(
             continue
 
         new_box = _choose_balloon_box(
-            weights_np=weights_np,
+            weights_np=active_weights_np,
             panel_bbox=panel_bbox,
+            panel_shape=panel_shape,
             excluded_boxes=excluded_boxes,
             placed_boxes=prior_boxes,
             orig_box=orig_box,
             panel_chars=panel_chars,
-            speaker_key=speaker_key,
+            speaker_key=active_speaker_key,
             wants_tail=wants_tail,
             prev_balloon_center=prev_center,
         )
@@ -775,8 +1039,8 @@ def plan_balloons_from_silhouettes(
 
         tail_dir = "none"
         rel_pos = ""
-        if wants_tail and speaker_key in panel_chars:
-            spk = panel_chars[speaker_key]
+        if wants_tail and active_speaker_key in panel_chars:
+            spk = panel_chars[active_speaker_key]
             tail_dir = _compute_tail_direction(
                 new_box,
                 spk["head_cx"],
@@ -788,7 +1052,7 @@ def plan_balloons_from_silhouettes(
                 updated_item.get("caption") or "",
                 balloon=balloon,
                 direction=tail_dir,
-                speaker_visual=char_visuals.get(speaker_key, ""),
+                speaker_visual=speaker_visual,
                 speaker_rel_pos=rel_pos,
             )
 
@@ -797,6 +1061,7 @@ def plan_balloons_from_silhouettes(
             "text_index": text_idx,
             "orig_source_index": orig_idx,
             "speaker": speaker,
+            "speaker_item_index": active_speaker_key if isinstance(active_speaker_key, int) else None,
             "orig_box": [round(v, 3) for v in orig_box],
             "new_box": [round(v, 3) for v in new_box],
             "tail_dir": tail_dir,
@@ -804,6 +1069,9 @@ def plan_balloons_from_silhouettes(
         })
 
     out["items"] = non_text_items + updated_text_items
+    if any(isinstance(it, dict) and it.get("bbox") is not None for it in out["items"]):
+        out.setdefault("bbox_coord_space", "abs_centralized")
+        out.setdefault("bbox_format", "yxyx")
     return out, orig_source_indices, debug_summary
 
 
@@ -813,6 +1081,7 @@ def encode_moss_layout_conditioning(
     *,
     routing: str = "attention",
     sequential_offload: bool = False,
+    orig_char_item_indices: Optional[dict[int, int]] = None,
     orig_source_indices: Optional[dict[int, int]] = None,
     scout_context: Optional[dict] = None,
 ):
@@ -839,7 +1108,13 @@ def encode_moss_layout_conditioning(
         and isinstance(cond[0][1], dict)
     ):
         token_info = (
-            extract_moss_character_tokens(clip, moss_text, layout, tokens_dict=tokens)
+            extract_moss_character_tokens(
+                clip,
+                moss_text,
+                layout,
+                tokens_dict=tokens,
+                orig_char_item_indices=orig_char_item_indices,
+            )
             if routing == "attention" else None
         )
         text_token_info = extract_moss_text_tokens(
@@ -873,15 +1148,16 @@ def run_attention_scout(
     scout_token_info: Optional[dict],
     sequential_offload: bool = False,
     auto_guard: bool = True,
-) -> tuple[Optional[torch.Tensor], list[str]]:
+) -> dict[str, Any]:
     """Run a single conditional-only early-exit Step-0 forward pass to probe silhouettes.
 
     Skips uncond CFG (cfg=1.0), skips VAE decode, skips face tracking, keeps
-    SnapRef/Spatial LoRA in Step-0 warmup, and bypasses DiT layers after
-    ``SCOUT_STOP_LAYER`` while keeping ComfyUI's prefetch/malloc scopes balanced.
+    SnapRef/Spatial LoRA in Step-0 warmup, records per-occurrence silhouettes,
+    and bypasses DiT layers after ``SCOUT_STOP_LAYER`` while keeping ComfyUI's
+    prefetch/malloc scopes balanced.
     """
     if scout_token_info is None or model is None:
-        return None, []
+        return {}
 
     import comfy.sample
     from .soya_model_memory import model_phase
@@ -889,8 +1165,6 @@ def run_attention_scout(
 
     t0 = time.perf_counter()
     scout_sink: dict[str, Any] = {}
-    # Pass steps=max(2, steps) so switch_step >= 1 keeps SnapRef & Spatial LoRA
-    # inactive on Step 0, matching Pass 2's Step-0 layout identically.
     scout_model = patch_moss_attention_router(
         model.clone(),
         scout_token_info,
@@ -901,9 +1175,9 @@ def run_attention_scout(
         mask_sink=scout_sink,
         face_tracking=False,
         probe_layers=SCOUT_PROBE_LAYERS,
+        record_occurrences=True,
     )
 
-    # Skip late DiT blocks after SCOUT_STOP_LAYER without raising inside the layer loop.
     def _noop_block(args, extra):
         return {"img": args["img"]}
 
@@ -922,7 +1196,6 @@ def run_attention_scout(
     batch_inds = latent_image.get("batch_index")
     noise = comfy.sample.prepare_noise(samples, int(seed), batch_inds)
 
-    # Run exactly Step 0 (last_step=1) with euler + cfg=1.0 (single cond-only forward pass).
     with model_phase(
         scout_model,
         sequential_offload,
@@ -946,16 +1219,24 @@ def run_attention_scout(
             seed=int(seed),
         )
 
-    exported = scout_sink.get("exported")
-    weights = exported.get("weights_chw") if isinstance(exported, dict) else None
-    char_names = list(exported.get("char_names") or []) if isinstance(exported, dict) else []
+    exported = scout_sink.get("exported") if isinstance(scout_sink.get("exported"), dict) else {}
+    weights = exported.get("weights_chw")
+    occ_weights = exported.get("occ_weights_mhw")
+    char_names = list(exported.get("char_names") or [])
+    occ_item_indices = list(exported.get("occ_item_indices") or [])
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     log.info(
-        "[MOSS:SCOUT] 1-step early-exit (layers 0..%d/%d) finished in %.1fms: chars=%s weights=%s",
+        "[MOSS:SCOUT] 1-step early-exit (layers 0..%d/%d) finished in %.1fms: chars=%s occ_items=%s weights=%s",
         SCOUT_STOP_LAYER,
         num_layers - 1,
         elapsed_ms,
         char_names,
-        tuple(weights.shape) if torch.is_tensor(weights) else None,
+        occ_item_indices,
+        tuple(occ_weights.shape) if torch.is_tensor(occ_weights) else (tuple(weights.shape) if torch.is_tensor(weights) else None),
     )
-    return weights, char_names
+    return {
+        "weights_chw": weights,
+        "char_names": char_names,
+        "occ_weights_mhw": occ_weights,
+        "occ_item_indices": occ_item_indices,
+    }

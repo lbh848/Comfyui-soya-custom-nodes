@@ -114,13 +114,13 @@ def character_names_in_layout(layout) -> list[str]:
     return names
 
 
-def _locate_character_char_spans(moss_text: str, layout: dict) -> list[tuple[str, list[tuple[int, int]]]]:
-    """Find character caption character-offset spans inside serialized ``moss_text``."""
+def _locate_character_char_spans(moss_text: str, layout: dict) -> list[tuple[str, list[tuple[int, int, int]]]]:
+    """Find character caption character-offset spans and source item indices inside ``moss_text``."""
     if not isinstance(layout, dict) or not moss_text:
         return []
-    grouped: "OrderedDict[str, tuple[str, list[tuple[int, int]]]]" = OrderedDict()
+    grouped: "OrderedDict[str, tuple[str, list[tuple[int, int, int]]]]" = OrderedDict()
     search_from = 0
-    for item in layout.get("items") or ():
+    for item_idx, item in enumerate(layout.get("items") or ()):
         if not isinstance(item, dict):
             continue
         if str(item.get("label") or "").strip().lower() != "character":
@@ -146,7 +146,7 @@ def _locate_character_char_spans(moss_text: str, layout: dict) -> list[tuple[str
         key = name.casefold()
         if key not in grouped:
             grouped[key] = (name, [])
-        grouped[key][1].append((idx, idx + span_len))
+        grouped[key][1].append((item_idx, idx, idx + span_len))
         search_from = idx + span_len
     return list(grouped.values())
 
@@ -347,7 +347,13 @@ def extract_moss_text_tokens(
     }
 
 
-def extract_moss_character_tokens(clip, moss_text: str, layout: dict, tokens_dict=None) -> Optional[dict]:
+def extract_moss_character_tokens(
+    clip,
+    moss_text: str,
+    layout: dict,
+    tokens_dict=None,
+    orig_char_item_indices: Optional[dict[int, int]] = None,
+) -> Optional[dict]:
     """Map character captions and non-character content in ``moss_text`` to token indices."""
     grouped_spans = _locate_character_char_spans(moss_text, layout)
     if not grouped_spans or clip is None:
@@ -360,13 +366,16 @@ def extract_moss_character_tokens(clip, moss_text: str, layout: dict, tokens_dic
     char_names: list[str] = []
     char_keys: list[str] = []
     char_occ_spans: list[list[list[int]]] = []
+    occ_item_indices: list[int] = []
+    occ_char_names: list[str] = []
+    occ_spans: list[list[int]] = []
     used_char_tokens: set[int] = set()
     bg_tokens: list[int] = []
 
     for display_name, span_list in grouped_spans:
         occs = []
         search_tok = 0
-        for cs, ce in span_list:
+        for item_idx, cs, ce in span_list:
             idxs, search_tok = _map_char_span_to_tokens(
                 cs, ce, moss_text, flat_ids, text_len, inner_tok, offsets,
                 offset_shift, stripped_lead, search_tok=search_tok,
@@ -374,6 +383,14 @@ def extract_moss_character_tokens(clip, moss_text: str, layout: dict, tokens_dic
             if idxs:
                 occs.append(idxs)
                 used_char_tokens.update(idxs)
+                mapped_idx = (
+                    int(orig_char_item_indices[item_idx])
+                    if isinstance(orig_char_item_indices, dict) and item_idx in orig_char_item_indices
+                    else int(item_idx)
+                )
+                occ_item_indices.append(mapped_idx)
+                occ_char_names.append(display_name)
+                occ_spans.append(idxs)
         if occs:
             char_names.append(display_name)
             char_keys.append(display_name.casefold())
@@ -403,6 +420,9 @@ def extract_moss_character_tokens(clip, moss_text: str, layout: dict, tokens_dic
         "char_names": char_names,
         "char_keys": char_keys,
         "char_occ_spans": char_occ_spans,
+        "occ_item_indices": occ_item_indices,
+        "occ_char_names": occ_char_names,
+        "occ_spans": occ_spans,
         "bg_tokens": bg_tokens,
         "text_len": text_len,
     }
@@ -959,9 +979,11 @@ class MossAttentionRouter:
         face_tracking: bool = True,
         face_detector=None,
         probe_layers: Optional[frozenset[int]] = None,
+        record_occurrences: bool = False,
     ):
         self.steps = max(1, int(steps or 1))
         self.probe_layers = frozenset(probe_layers) if probe_layers is not None else PROBE_LAYERS
+        self.record_occurrences = bool(record_occurrences)
         self.cached_masks = cached_masks if (isinstance(cached_masks, dict) and torch.is_tensor(cached_masks.get("weights_chw"))) else None
         self.switch_step, self.max_record_step = schedule_for_steps(
             self.steps, has_cached_masks=self.cached_masks is not None,
@@ -971,6 +993,9 @@ class MossAttentionRouter:
             self.char_keys: list[str] = list(self.cached_masks.get("char_keys") or [])
             self.char_names: list[str] = list(self.cached_masks.get("char_names") or self.char_keys)
             self.char_occ_spans: list[list[torch.Tensor]] = []
+            self.occ_item_indices: list[int] = []
+            self.occ_char_names: list[str] = []
+            self.occ_spans: list[torch.Tensor] = []
             self.bg_span: Optional[torch.Tensor] = None
             self.text_items: list[dict] = []
             self.text_item_spans: list[torch.Tensor] = []
@@ -982,6 +1007,13 @@ class MossAttentionRouter:
             self.char_occ_spans = [
                 [torch.tensor(idxs, dtype=torch.long) for idxs in occs if idxs]
                 for occs in (info.get("char_occ_spans") or [])
+            ]
+            self.occ_item_indices = [int(v) for v in (info.get("occ_item_indices") or [])]
+            self.occ_char_names = list(info.get("occ_char_names") or [])
+            self.occ_spans = [
+                torch.tensor(idxs, dtype=torch.long)
+                for idxs in (info.get("occ_spans") or [])
+                if idxs
             ]
             bg = info.get("bg_tokens") or []
             self.bg_span = torch.tensor(bg, dtype=torch.long) if bg else None
@@ -1003,6 +1035,7 @@ class MossAttentionRouter:
         self._lat_h = 0
         self._lat_w = 0
         self._acc_char: Optional[torch.Tensor] = None
+        self._acc_occ: Optional[torch.Tensor] = None
         self._acc_bg: Optional[torch.Tensor] = None
         self._acc_text: Optional[torch.Tensor] = None
         self._acc_count = 0
@@ -1022,6 +1055,7 @@ class MossAttentionRouter:
         self._lat_h = 0
         self._lat_w = 0
         self._acc_char = None
+        self._acc_occ = None
         self._acc_bg = None
         self._acc_text = None
         self._acc_count = 0
@@ -1061,6 +1095,7 @@ class MossAttentionRouter:
                 self._lat_h, self._lat_w = lat_h, lat_w
                 if self.cached_masks is None:
                     self._acc_char = None
+                    self._acc_occ = None
                     self._acc_bg = None
                     self._acc_text = None
                     self._acc_count = 0
@@ -1266,10 +1301,18 @@ class MossAttentionRouter:
         text_positions = self.export_text_positions()
         if weights is None and not text_positions:
             return None
+        occ_weights = None
+        if self.record_occurrences and self._acc_occ is not None and self._acc_count > 0:
+            mean_occ = self._acc_occ / float(self._acc_count)
+            mean_bg = None if self._acc_bg is None else (self._acc_bg / float(self._acc_count))
+            occ_weights = compute_attention_weights(mean_occ, mean_bg).detach().cpu().clone()
         return {
             "char_names": list(self.char_names),
             "char_keys": list(self.char_keys),
             "weights_chw": weights.detach().cpu().clone() if weights is not None else None,
+            "occ_weights_mhw": occ_weights,
+            "occ_item_indices": list(self.occ_item_indices),
+            "occ_char_names": list(self.occ_char_names),
             "face_positions": self.export_face_positions(),
             "text_positions": text_positions,
         }
@@ -1310,6 +1353,7 @@ class MossAttentionRouter:
 
             if self.char_occ_spans:
                 char_maps = []
+                flat_occ_maps = []
                 for occs in self.char_occ_spans:
                     if not occs:
                         char_maps.append(torch.zeros((self._lat_h, self._lat_w), dtype=torch.float32))
@@ -1318,9 +1362,12 @@ class MossAttentionRouter:
                         probs[:, sp.to(dev)].sum(dim=-1).view(self._lat_h, self._lat_w)
                         for sp in occs
                     ]
+                    if self.record_occurrences:
+                        flat_occ_maps.extend(t.cpu() for t in occ_tensors)
                     merged = torch.stack(occ_tensors, dim=0).max(dim=0).values if len(occ_tensors) > 1 else occ_tensors[0]
                     char_maps.append(merged.cpu())
                 ch_stack = torch.stack(char_maps, dim=0)
+                occ_stack = torch.stack(flat_occ_maps, dim=0) if (self.record_occurrences and flat_occ_maps) else None
 
                 bg_map = None
                 if self.bg_span is not None and self.bg_span.numel() > 0:
@@ -1328,9 +1375,12 @@ class MossAttentionRouter:
 
                 if self._acc_char is None:
                     self._acc_char = ch_stack
+                    self._acc_occ = occ_stack
                     self._acc_bg = bg_map
                 else:
                     self._acc_char += ch_stack
+                    if self._acc_occ is not None and occ_stack is not None:
+                        self._acc_occ += occ_stack
                     if self._acc_bg is not None and bg_map is not None:
                         self._acc_bg += bg_map
                 self._acc_count += 1
@@ -1441,6 +1491,7 @@ def patch_moss_attention_router(
     mask_sink: Optional[dict] = None,
     face_tracking: bool = True,
     probe_layers: Optional[frozenset[int]] = None,
+    record_occurrences: bool = False,
 ):
     """Attach a shared 1-Pass MOSS attention router outermost on ``model``."""
     latent_format = getattr(getattr(model, "model", None), "latent_format", None)
@@ -1452,6 +1503,7 @@ def patch_moss_attention_router(
         latent_format=latent_format,
         face_tracking=face_tracking,
         probe_layers=probe_layers,
+        record_occurrences=record_occurrences,
     )
     if not router.active:
         return model

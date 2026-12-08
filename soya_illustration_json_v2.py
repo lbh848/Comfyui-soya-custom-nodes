@@ -713,7 +713,7 @@ class SoyaMossPromptEncodeV2_mdsoya:
         layout = read_field(payload, "moss", {})
         routing = resolve_character_routing(payload)
         if isinstance(layout, dict) and should_run_balloon_scout(payload):
-            scout_layout = build_scout_layout(layout)
+            scout_layout, orig_char_item_indices = build_scout_layout(layout)
             scout_ctx = {
                 "clip": clip,
                 "layout": layout,
@@ -725,6 +725,7 @@ class SoyaMossPromptEncodeV2_mdsoya:
                 scout_layout,
                 routing=routing,
                 sequential_offload=sequential_offload,
+                orig_char_item_indices=orig_char_item_indices,
                 scout_context=scout_ctx,
             )
             return (cond,)
@@ -1313,7 +1314,7 @@ def register_illustration_v2(class_mappings, display_mappings):
                             pass2_layout = scout_ctx["layout"]
                             orig_source_indices = None
                             try:
-                                scout_weights, scout_chars = run_attention_scout(
+                                scout_data = run_attention_scout(
                                     model=raw_input_model if raw_input_model is not None else kwargs["model"],
                                     scout_positive=positive,
                                     negative=kwargs["negative"],
@@ -1325,12 +1326,16 @@ def register_illustration_v2(class_mappings, display_mappings):
                                     sequential_offload=sequential_offload,
                                     auto_guard=is_moss_phase_node,
                                 )
+                                scout_weights = scout_data.get("weights_chw")
+                                scout_chars = scout_data.get("char_names") or []
                                 if scout_weights is not None and scout_chars:
                                     pass2_layout, orig_source_indices, scout_summary = plan_balloons_from_silhouettes(
                                         scout_ctx["layout"],
                                         scout_ctx.get("dialogue_meta") or [],
                                         scout_weights,
                                         scout_chars,
+                                        occ_weights_mhw=scout_data.get("occ_weights_mhw"),
+                                        occ_item_indices=scout_data.get("occ_item_indices"),
                                     )
                                     logging.info(
                                         "[MOSS:SCOUT] planned %d balloon(s): %s",
