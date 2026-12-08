@@ -413,10 +413,11 @@ def edit_denoised_tails_local_roi(
         body_area = max(1, int(body.sum()))
         dist_from_body = cv2.distanceTransform((1 - body).astype(np.uint8), cv2.DIST_L2, 5)
 
-        c_pos_px = np.zeros((rh, rw), dtype=bool)
         c_guard_px = np.zeros((rh, rw), dtype=bool)
         tail_geom = None
         path_blocked = False
+        spk_x = spk_y = 0.0
+        others_px: list[tuple[float, float]] = []
 
         if wants_tail and spk_anchor is not None:
             spk_x = spk_anchor[0] * img_w - ox_px
@@ -460,30 +461,36 @@ def edit_denoised_tails_local_roi(
             vx, vy = spk_x - lx, spk_y - ly
             seg_len = max(1.0, math.hypot(vx, vy))
             ux, uy = vx / seg_len, vy / seg_len
-            stop_dist = max(40.0, min(108.0, seg_len - 48.0))
             if spk_face is not None:
                 fx0 = spk_face[0] * img_w - ox_px
                 fy0 = spk_face[1] * img_h - oy_px
                 fx1 = spk_face[2] * img_w - ox_px
                 fy1 = spk_face[3] * img_h - oy_px
-                for d_try in np.linspace(22.0, seg_len, 80):
-                    tx_try = lx + ux * d_try
-                    ty_try = ly + uy * d_try
-                    if (fx0 - 24.0) <= tx_try <= (fx1 + 24.0) and (fy0 - 24.0) <= ty_try <= (fy1 + 24.0):
-                        stop_dist = max(36.0, min(108.0, float(d_try)))
-                        break
+                stop_dist = max(16.0, min(108.0, seg_len - 48.0))
+                if (fx0 - 20.0) <= lx <= (fx1 + 20.0) and (fy0 - 20.0) <= ly <= (fy1 + 20.0):
+                    # Balloon border already touches the speaker's face margin: keep tail short or skip.
+                    stop_dist = 12.0
+                else:
+                    for d_try in np.linspace(14.0, seg_len, 80):
+                        tx_try = lx + ux * d_try
+                        ty_try = ly + uy * d_try
+                        if (fx0 - 24.0) <= tx_try <= (fx1 + 24.0) and (fy0 - 24.0) <= ty_try <= (fy1 + 24.0):
+                            stop_dist = max(16.0, min(108.0, float(d_try)))
+                            break
+            else:
+                # Silhouette fallback (e.g. closed eyes missed by YOLO): leave generous headroom
+                # so the tail doesn't dig into the speaker's forehead/bangs when very close.
+                stop_dist = max(16.0, min(96.0, seg_len - 52.0))
+                if weights_chw is not None:
+                    spk_ch = next((i for i, n in enumerate(char_names) if n.casefold() == speaker.casefold()), None)
+                    if spk_ch is not None:
+                        lx_lat = max(0, min(lat_w - 1, int((ox_px + lx + ux * 16.0) / 16.0)))
+                        ly_lat = max(0, min(lat_h - 1, int((oy_px + ly + uy * 16.0) / 16.0)))
+                        if float(weights_chw[spk_ch, ly_lat, lx_lat]) >= 0.45:
+                            stop_dist = min(stop_dist, 24.0)
 
             tx, ty = lx + ux * stop_dist, ly + uy * stop_dist
             tail_geom = (lx, ly, tx, ty, ux, uy, stop_dist)
-
-            if not path_blocked:
-                gy_p, gx_p = np.mgrid[0:rh, 0:rw].astype(np.float32)
-                rx_p, ry_p = gx_p - lx, gy_p - ly
-                proj_p = rx_p * ux + ry_p * uy
-                perp_p = np.abs(rx_p * (-uy) + ry_p * ux)
-                t_p = np.clip(proj_p / max(1.0, stop_dist), 0.0, 1.0)
-                c_pos_px = (body == 0) & in_panel_px & (proj_p >= 0.0) & (proj_p <= stop_dist + 14.0) & (perp_p <= (22.0 - 8.0 * t_p))
-                c_guard_px = (body == 0) & in_panel_px & (proj_p >= -6.0) & (proj_p <= stop_dist + 20.0) & (perp_p <= (30.0 - 8.0 * t_p))
 
         rgb_f = roi_rgb.astype(np.float32)
         lum = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
@@ -491,34 +498,143 @@ def edit_denoised_tails_local_roi(
         rb_diff = rgb_f[:, :, 0] - rgb_f[:, :, 2]
         dist_fill = np.linalg.norm(rgb_f - fill_rgb[None, None, :], axis=2)
         bright_like = (dist_fill <= 52.0) & (lum >= 182.0) & (sat <= 26.0) & (rb_diff <= 18.0)
+        dot_bright = (dist_fill <= 64.0) & (lum >= 170.0) & (sat <= 34.0) & (rb_diff <= 22.0)
 
         edited_rgb = roi_rgb.copy()
         changed_px = np.zeros((rh, rw), dtype=np.uint8)
 
-        # 1) Erase wrong-side / double / offscreen tails & thought circles in C_neg
-        c_neg_px = (body == 0) & (dist_from_body > 0.0) & (dist_from_body <= 80.0) & in_panel_px & (~c_guard_px) & (~face_core_px)
-        cand_wrong = (bright_like & c_neg_px).astype(np.uint8)
-        num_l, lbls, stats, _ = cv2.connectedComponentsWithStats(cand_wrong, connectivity=8)
+        # 0) Check if MOSS already drew a single valid attached tail pointing toward the speaker
+        #    (within +-42 deg and not aiming at a non-speaker). If so, guard ONLY that tail;
+        #    otherwise guard ONLY a tight corridor around the planned new tail so wrong-angle tails
+        #    cannot hide inside a wide guard and cause double tails.
         body_touch = cv2.dilate(body, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
-        wrong_mask = np.zeros((rh, rw), dtype=np.uint8)
         max_tail_area = min(3800, max(900, int(body_area * 0.16)))
+        keep_existing_mask = np.zeros((rh, rw), dtype=bool)
+        has_valid_existing_tail = False
 
-        for l_idx in range(1, num_l):
-            area = int(stats[l_idx, cv2.CC_STAT_AREA])
-            bw = int(stats[l_idx, cv2.CC_STAT_WIDTH])
-            bh = int(stats[l_idx, cv2.CC_STAT_HEIGHT])
-            comp = lbls == l_idx
+        if wants_tail and not path_blocked and tail_geom is not None:
+            ring_all = (body == 0) & (dist_from_body > 0.0) & (dist_from_body <= 85.0) & in_panel_px & (~face_core_px)
+            att_n, att_lbls, att_stats, _ = cv2.connectedComponentsWithStats((bright_like & ring_all).astype(np.uint8), connectivity=8)
+            best_existing_score = -1.0
+            best_existing_comp = None
+            for li in range(1, att_n):
+                area = int(att_stats[li, cv2.CC_STAT_AREA])
+                bw = int(att_stats[li, cv2.CC_STAT_WIDTH])
+                bh = int(att_stats[li, cv2.CC_STAT_HEIGHT])
+                if not (85 <= area <= max_tail_area and max(bw, bh) <= 105):
+                    continue
+                comp = att_lbls == li
+                if not bool((comp & body_touch).any()):
+                    continue
+                dists_c = dist_from_body[comp]
+                max_d = float(dists_c.max())
+                if max_d < 16.0:
+                    continue
+                ys_c, xs_c = np.nonzero(comp)
+                base_sel = dists_c <= (float(dists_c.min()) + 5.0)
+                tip_sel = dists_c >= (max_d - 5.0)
+                base_x, base_y = float(xs_c[base_sel].mean()), float(ys_c[base_sel].mean())
+                tip_x, tip_y = float(xs_c[tip_sel].mean()), float(ys_c[tip_sel].mean())
+                tvx, tvy = tip_x - base_x, tip_y - base_y
+                tlen = math.hypot(tvx, tvy)
+                svx, svy = spk_x - base_x, spk_y - base_y
+                slen = math.hypot(svx, svy)
+                if tlen < 8.0 or slen < 1.0:
+                    continue
+                cos_spk = (tvx * svx + tvy * svy) / (tlen * slen)
+                if cos_spk < 0.74:  # > ~42 deg away from speaker
+                    continue
+                # Reject if this existing tail points more cleanly at a closer non-speaker.
+                aims_other = False
+                for ox_o, oy_o in others_px:
+                    ovx, ovy = ox_o - base_x, oy_o - base_y
+                    olen = math.hypot(ovx, ovy)
+                    if olen < 1.0:
+                        continue
+                    cos_other = (tvx * ovx + tvy * ovy) / (tlen * olen)
+                    if cos_other > 0.88 and olen < slen * 1.15:
+                        aims_other = True
+                        break
+                if aims_other:
+                    continue
+                score = cos_spk * math.sqrt(float(area))
+                if score > best_existing_score:
+                    best_existing_score = score
+                    best_existing_comp = comp
+
+            if best_existing_comp is not None:
+                has_valid_existing_tail = True
+                keep_existing_mask = cv2.dilate(
+                    best_existing_comp.astype(np.uint8),
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)),
+                ) > 0
+                c_guard_px = keep_existing_mask & (body == 0)
+            else:
+                lx, ly, tx, ty, ux, uy, stop_dist = tail_geom
+                gy_p, gx_p = np.mgrid[0:rh, 0:rw].astype(np.float32)
+                rx_p, ry_p = gx_p - lx, gy_p - ly
+                proj_p = rx_p * ux + ry_p * uy
+                perp_p = np.abs(rx_p * (-uy) + ry_p * ux)
+                t_p = np.clip(proj_p / max(1.0, stop_dist), 0.0, 1.0)
+                # Tight guard around the planned new tail so wrong-angle tails nearby get erased!
+                c_guard_px = (body == 0) & in_panel_px & (proj_p >= -4.0) & (proj_p <= stop_dist + 10.0) & (perp_p <= (15.0 - 5.0 * t_p))
+
+        # 1) Erase wrong-side / double / offscreen tails & thought circles (o o o) in C_neg
+        c_neg_px = (body == 0) & (dist_from_body > 0.0) & (dist_from_body <= 84.0) & in_panel_px & (~c_guard_px) & (~face_core_px)
+        wrong_mask = np.zeros((rh, rw), dtype=np.uint8)
+
+        # 1a) Attached wrong tails (strict neutral white)
+        att_wrong_n, att_wrong_lbls, att_wrong_stats, _ = cv2.connectedComponentsWithStats((bright_like & c_neg_px).astype(np.uint8), connectivity=8)
+        for l_idx in range(1, att_wrong_n):
+            area = int(att_wrong_stats[l_idx, cv2.CC_STAT_AREA])
+            bw = int(att_wrong_stats[l_idx, cv2.CC_STAT_WIDTH])
+            bh = int(att_wrong_stats[l_idx, cv2.CC_STAT_HEIGHT])
+            comp = att_wrong_lbls == l_idx
             touches_body = bool((comp & body_touch).any())
-            min_d = float(dist_from_body[comp].min())
             max_d = float(dist_from_body[comp].max())
-            if touches_body and 18 <= area <= max_tail_area and max_d >= 5.0 and max(bw, bh) <= 105:
+            if touches_body and 16 <= area <= max_tail_area and max_d >= 5.0 and max(bw, bh) <= 105:
                 wrong_mask[comp] = 1
-            elif (not touches_body) and 12 <= area <= 1100 and min_d <= 72.0 and max(bw, bh) <= 46:
+
+        # 1b) Detached small thought-bubble trail dots (o o o) — catches tiny 4px+ dots
+        dot_n, dot_lbls, dot_stats, _ = cv2.connectedComponentsWithStats((dot_bright & c_neg_px).astype(np.uint8), connectivity=8)
+        for l_idx in range(1, dot_n):
+            area = int(dot_stats[l_idx, cv2.CC_STAT_AREA])
+            bw = int(dot_stats[l_idx, cv2.CC_STAT_WIDTH])
+            bh = int(dot_stats[l_idx, cv2.CC_STAT_HEIGHT])
+            comp = dot_lbls == l_idx
+            if bool((comp & body_touch).any()):
+                continue
+            min_d = float(dist_from_body[comp].min())
+            if 4 <= area <= 1100 and min_d <= 82.0 and max(bw, bh) <= 48:
                 wrong_mask[comp] = 1
+
+        # 1c) Tiny dark-outlined thought circles sitting on bright white clothes/backgrounds
+        #     (where the white dot blends into white clothing leaving a small dark ring near the balloon)
+        close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        lum_u8 = np.clip(lum, 0, 255).astype(np.uint8)
+        dark_strokes = ((cv2.morphologyEx(lum_u8, cv2.MORPH_CLOSE, close_k).astype(np.float32) - lum) > 32.0) & (lum < 135.0)
+        near_neg = c_neg_px & (dist_from_body >= 3.0) & (dist_from_body <= 65.0) & (~body_touch)
+        ring_n, ring_lbls, ring_stats, _ = cv2.connectedComponentsWithStats((dark_strokes & near_neg).astype(np.uint8), connectivity=8)
+        for l_idx in range(1, ring_n):
+            area = int(ring_stats[l_idx, cv2.CC_STAT_AREA])
+            bw = int(ring_stats[l_idx, cv2.CC_STAT_WIDTH])
+            bh = int(ring_stats[l_idx, cv2.CC_STAT_HEIGHT])
+            if not (6 <= area <= 320 and 5 <= bw <= 32 and 5 <= bh <= 32):
+                continue
+            ar = float(bw) / float(max(1, bh))
+            if not (0.45 <= ar <= 2.2):
+                continue
+            rx0_r = int(ring_stats[l_idx, cv2.CC_STAT_LEFT])
+            ry0_r = int(ring_stats[l_idx, cv2.CC_STAT_TOP])
+            patch_lum = lum[ry0_r:ry0_r + bh, rx0_r:rx0_r + bw]
+            # Confirm enclosed/center pixel is bright (a hollow white thought circle, not a hair strand)
+            cy_r, cx_r = bh // 2, bw // 2
+            if float(patch_lum[max(0, cy_r - 1):cy_r + 2, max(0, cx_r - 1):cx_r + 2].max()) >= 170.0:
+                wrong_mask[ring_lbls == l_idx] = 1
 
         if int(wrong_mask.sum()) > 0:
             k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-            erase_mask = (cv2.dilate(wrong_mask, k_dil) > 0) & (body == 0) & (~face_core_px)
+            erase_mask = (cv2.dilate(wrong_mask, k_dil) > 0) & (body == 0) & (~face_core_px) & (~c_guard_px)
             if int(erase_mask.sum()) > 0:
                 bgr = cv2.cvtColor(edited_rgb, cv2.COLOR_RGB2BGR)
                 inpainted = cv2.inpaint(bgr, (erase_mask.astype(np.uint8) * 255), 6, cv2.INPAINT_TELEA)
@@ -529,20 +645,17 @@ def edit_denoised_tails_local_roi(
                 changed_px |= (erase_mask | seam).astype(np.uint8)
 
         # 2) Sketch crisp outlined speaker tail in C_pos if none already exists and path is clear
-        if wants_tail and not path_blocked and tail_geom is not None:
+        if wants_tail and not path_blocked and not has_valid_existing_tail and tail_geom is not None:
             lx, ly, tx, ty, ux, uy, stop_dist = tail_geom
-            pos_bright = bright_like & c_pos_px & (dist_from_body >= 10.0)
-            existing_pos_px = int(pos_bright.sum())
-            existing_pos_reach = float(dist_from_body[pos_bright].max()) if existing_pos_px > 0 else 0.0
-            if not (existing_pos_px >= 140 and existing_pos_reach >= 22.0):
+            if stop_dist >= 14.0:
                 px_n, py_n = -uy, ux
-                base_half = max(10.0, min(15.0, stop_dist * 0.20))
-                b_in_x, b_in_y = lx - ux * 8.0, ly - uy * 8.0
+                base_half = max(6.5, min(14.5, stop_dist * 0.24))
+                b_in_x, b_in_y = lx - ux * 7.0, ly - uy * 7.0
                 b_L = (b_in_x + px_n * base_half, b_in_y + py_n * base_half)
                 b_R = (b_in_x - px_n * base_half, b_in_y - py_n * base_half)
 
                 curve_sign = 1.0 if py_n >= 0 else -1.0
-                bend = min(13.0, stop_dist * 0.13) * curve_sign
+                bend = min(12.0, stop_dist * 0.13) * curve_sign
                 mid_x = lx + ux * (stop_dist * 0.52) + px_n * bend
                 mid_y = ly + uy * (stop_dist * 0.52) + py_n * bend
                 ctrl_L = (mid_x + px_n * (base_half * 0.34), mid_y + py_n * (base_half * 0.34))
@@ -559,7 +672,7 @@ def edit_denoised_tails_local_roi(
                 draw = ImageDraw.Draw(pil_img)
 
                 if balloon == "thought":
-                    for frac, rad in ((0.22, 9.5), (0.52, 6.5), (0.80, 4.2)):
+                    for frac, rad in ((0.22, min(9.5, stop_dist * 0.16)), (0.52, min(6.5, stop_dist * 0.11)), (0.80, min(4.2, stop_dist * 0.08))):
                         cx_c = lx + ux * (stop_dist * frac) + px_n * (bend * 0.5 * math.sin(frac * math.pi))
                         cy_c = ly + uy * (stop_dist * frac) + py_n * (bend * 0.5 * math.sin(frac * math.pi))
                         draw.ellipse([cx_c - rad, cy_c - rad, cx_c + rad, cy_c + rad], fill=fill_col, outline=ink_col, width=2)
