@@ -702,35 +702,43 @@ class SoyaMossPromptEncodeV2_mdsoya:
         }
 
     def encode(self, clip, prompt_json):
-        from .soya_model_memory import model_phase
-        from .soya_moss_attention_routing import (
-            MOSS_CHAR_TOKENS_META_KEY,
-            MOSS_TEXT_TOKENS_META_KEY,
-            extract_moss_character_tokens,
-            extract_moss_text_tokens,
-            resolve_character_routing,
+        from .soya_moss_attention_routing import resolve_character_routing
+        from .soya_moss_balloon_scout import (
+            build_scout_layout,
+            encode_moss_layout_conditioning,
+            should_run_balloon_scout,
         )
         payload = read_payload(prompt_json)
         sequential_offload = read_field(payload, "workflow.sequential_offload", False) is True
-        moss_text = field_value(payload, "moss", "STRING")
         layout = read_field(payload, "moss", {})
         routing = resolve_character_routing(payload)
-        with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
-            tokens = clip.tokenize(moss_text)
-            cond = clip.encode_from_tokens_scheduled(tokens)
-        if isinstance(layout, dict) and isinstance(cond, list) and cond and isinstance(cond[0], (list, tuple)) and len(cond[0]) >= 2 and isinstance(cond[0][1], dict):
-            token_info = (
-                extract_moss_character_tokens(clip, moss_text, layout, tokens_dict=tokens)
-                if routing == "attention" else None
+        if isinstance(layout, dict) and should_run_balloon_scout(payload):
+            scout_layout = build_scout_layout(layout)
+            scout_ctx = {
+                "clip": clip,
+                "layout": layout,
+                "dialogue_meta": read_field(payload, "workflow.dialogue_meta", []),
+                "sequential_offload": sequential_offload,
+            }
+            cond = encode_moss_layout_conditioning(
+                clip,
+                scout_layout,
+                routing=routing,
+                sequential_offload=sequential_offload,
+                scout_context=scout_ctx,
             )
-            text_token_info = extract_moss_text_tokens(clip, moss_text, layout, tokens_dict=tokens)
-            if token_info is not None or text_token_info is not None:
-                meta = dict(cond[0][1])
-                if token_info is not None:
-                    meta[MOSS_CHAR_TOKENS_META_KEY] = token_info
-                if text_token_info is not None:
-                    meta[MOSS_TEXT_TOKENS_META_KEY] = text_token_info
-                cond = [[cond[0][0], meta], *cond[1:]]
+            return (cond,)
+        if not isinstance(layout, dict):
+            from .soya_model_memory import model_phase
+            moss_text = field_value(payload, "moss", "STRING")
+            with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
+                return (clip.encode_from_tokens_scheduled(clip.tokenize(moss_text)),)
+        cond = encode_moss_layout_conditioning(
+            clip,
+            layout,
+            routing=routing,
+            sequential_offload=sequential_offload,
+        )
         return (cond,)
 
 
@@ -1258,9 +1266,17 @@ def register_illustration_v2(class_mappings, display_mappings):
                             model_needs_moss_attention_routing,
                             patch_moss_attention_router,
                         )
+                        from .soya_moss_balloon_scout import (
+                            MOSS_SCOUT_CONTEXT_KEY,
+                            MOSS_SCOUT_POSITIVE_ATTACHMENT,
+                            encode_moss_layout_conditioning,
+                            plan_balloons_from_silhouettes,
+                            run_attention_scout,
+                        )
                         positive = kwargs.get("positive")
                         token_info = None
                         text_token_info = None
+                        scout_ctx = None
                         if (
                             isinstance(positive, (list, tuple))
                             and positive
@@ -1270,6 +1286,82 @@ def register_illustration_v2(class_mappings, display_mappings):
                         ):
                             token_info = positive[0][1].get(MOSS_CHAR_TOKENS_META_KEY)
                             text_token_info = positive[0][1].get(MOSS_TEXT_TOKENS_META_KEY)
+                            scout_ctx = positive[0][1].get(MOSS_SCOUT_CONTEXT_KEY)
+
+                        if (
+                            spec["name"] == "SoyaHiresfixToggleV2_moss_mdsoya"
+                            and isinstance(scout_ctx, dict)
+                            and raw_input_model is not None
+                            and hasattr(raw_input_model, "get_attachment")
+                        ):
+                            scout_pos = raw_input_model.get_attachment(MOSS_SCOUT_POSITIVE_ATTACHMENT)
+                            if scout_pos is not None:
+                                kwargs["positive"] = scout_pos
+                                positive = scout_pos
+                                if (
+                                    isinstance(positive, (list, tuple))
+                                    and positive
+                                    and isinstance(positive[0], (list, tuple))
+                                    and len(positive[0]) >= 2
+                                    and isinstance(positive[0][1], dict)
+                                ):
+                                    token_info = positive[0][1].get(MOSS_CHAR_TOKENS_META_KEY)
+                                    text_token_info = positive[0][1].get(MOSS_TEXT_TOKENS_META_KEY)
+                                    scout_ctx = None
+
+                        if is_first_moss_sampler and isinstance(scout_ctx, dict):
+                            pass2_layout = scout_ctx["layout"]
+                            orig_source_indices = None
+                            try:
+                                scout_weights, scout_chars = run_attention_scout(
+                                    model=raw_input_model if raw_input_model is not None else kwargs["model"],
+                                    scout_positive=positive,
+                                    negative=kwargs["negative"],
+                                    latent_image=kwargs["latent_image"],
+                                    seed=int(kwargs.get("seed", 0)),
+                                    steps=int(kwargs.get("steps") or 5),
+                                    scheduler=str(kwargs.get("scheduler") or "simple"),
+                                    scout_token_info=token_info,
+                                    sequential_offload=sequential_offload,
+                                    auto_guard=is_moss_phase_node,
+                                )
+                                if scout_weights is not None and scout_chars:
+                                    pass2_layout, orig_source_indices, scout_summary = plan_balloons_from_silhouettes(
+                                        scout_ctx["layout"],
+                                        scout_ctx.get("dialogue_meta") or [],
+                                        scout_weights,
+                                        scout_chars,
+                                    )
+                                    logging.info(
+                                        "[MOSS:SCOUT] planned %d balloon(s): %s",
+                                        len(scout_summary),
+                                        scout_summary,
+                                    )
+                            except Exception as exc:
+                                logging.warning("[MOSS:SCOUT] fallback to original layout after error: %s", exc)
+
+                            pass2_cond = encode_moss_layout_conditioning(
+                                scout_ctx["clip"],
+                                pass2_layout,
+                                routing="attention",
+                                sequential_offload=bool(scout_ctx.get("sequential_offload")),
+                                orig_source_indices=orig_source_indices,
+                            )
+                            kwargs["positive"] = pass2_cond
+                            if raw_input_model is not None and hasattr(raw_input_model, "set_attachments"):
+                                raw_input_model.set_attachments(MOSS_SCOUT_POSITIVE_ATTACHMENT, pass2_cond)
+                            positive = pass2_cond
+                            token_info = positive[0][1].get(MOSS_CHAR_TOKENS_META_KEY) if (
+                                isinstance(positive, (list, tuple)) and positive
+                                and isinstance(positive[0], (list, tuple)) and len(positive[0]) >= 2
+                                and isinstance(positive[0][1], dict)
+                            ) else None
+                            text_token_info = positive[0][1].get(MOSS_TEXT_TOKENS_META_KEY) if (
+                                isinstance(positive, (list, tuple)) and positive
+                                and isinstance(positive[0], (list, tuple)) and len(positive[0]) >= 2
+                                and isinstance(positive[0][1], dict)
+                            ) else None
+
                         needs_routing = model_needs_moss_attention_routing(kwargs.get("model"))
                         should_probe_for_preview = is_first_moss_sampler and (
                             token_info is not None or text_token_info is not None

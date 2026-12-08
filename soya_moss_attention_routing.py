@@ -303,7 +303,13 @@ def _map_char_span_to_tokens(
     return list(range(s, e)), e
 
 
-def extract_moss_text_tokens(clip, moss_text: str, layout: dict, tokens_dict=None) -> Optional[dict]:
+def extract_moss_text_tokens(
+    clip,
+    moss_text: str,
+    layout: dict,
+    tokens_dict=None,
+    orig_source_indices: Optional[dict[int, int]] = None,
+) -> Optional[dict]:
     """Map ``label == 'text'`` dialogue strings in ``moss_text`` to token index spans."""
     raw_items = _locate_text_value_char_spans(moss_text, layout)
     if not raw_items or clip is None:
@@ -323,9 +329,12 @@ def extract_moss_text_tokens(clip, moss_text: str, layout: dict, tokens_dict=Non
         )
         if not idxs:
             continue
+        source_index = entry["source_index"]
+        if isinstance(orig_source_indices, dict) and source_index in orig_source_indices:
+            source_index = int(orig_source_indices[source_index])
         mapped_items.append({
             "text_index": entry["text_index"],
-            "source_index": entry["source_index"],
+            "source_index": source_index,
             "text": entry["text"],
             "token_indices": idxs,
             "json_bbox": entry["json_bbox"],
@@ -949,8 +958,10 @@ class MossAttentionRouter:
         latent_format=None,
         face_tracking: bool = True,
         face_detector=None,
+        probe_layers: Optional[frozenset[int]] = None,
     ):
         self.steps = max(1, int(steps or 1))
+        self.probe_layers = frozenset(probe_layers) if probe_layers is not None else PROBE_LAYERS
         self.cached_masks = cached_masks if (isinstance(cached_masks, dict) and torch.is_tensor(cached_masks.get("weights_chw"))) else None
         self.switch_step, self.max_record_step = schedule_for_steps(
             self.steps, has_cached_masks=self.cached_masks is not None,
@@ -1267,7 +1278,7 @@ class MossAttentionRouter:
         if self.cached_masks is not None or self.current_step >= self.max_record_step:
             return
         block_idx = transformer_options.get("block_index")
-        if block_idx not in PROBE_LAYERS:
+        if block_idx not in self.probe_layers:
             return
         hw = self._lat_h * self._lat_w
         if hw <= 0 or q.ndim != 3 or q.shape[1] != hw + self.text_len:
@@ -1429,6 +1440,7 @@ def patch_moss_attention_router(
     source_model=None,
     mask_sink: Optional[dict] = None,
     face_tracking: bool = True,
+    probe_layers: Optional[frozenset[int]] = None,
 ):
     """Attach a shared 1-Pass MOSS attention router outermost on ``model``."""
     latent_format = getattr(getattr(model, "model", None), "latent_format", None)
@@ -1439,6 +1451,7 @@ def patch_moss_attention_router(
         cached_masks=cached_masks,
         latent_format=latent_format,
         face_tracking=face_tracking,
+        probe_layers=probe_layers,
     )
     if not router.active:
         return model
