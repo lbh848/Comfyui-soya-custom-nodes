@@ -498,7 +498,6 @@ def edit_denoised_tails_local_roi(
         rb_diff = rgb_f[:, :, 0] - rgb_f[:, :, 2]
         dist_fill = np.linalg.norm(rgb_f - fill_rgb[None, None, :], axis=2)
         bright_like = (dist_fill <= 52.0) & (lum >= 182.0) & (sat <= 26.0) & (rb_diff <= 18.0)
-        dot_bright = (dist_fill <= 64.0) & (lum >= 170.0) & (sat <= 34.0) & (rb_diff <= 22.0)
 
         edited_rgb = roi_rgb.copy()
         changed_px = np.zeros((rh, rw), dtype=np.uint8)
@@ -580,7 +579,7 @@ def edit_denoised_tails_local_roi(
                 c_guard_px = (body == 0) & in_panel_px & (proj_p >= -4.0) & (proj_p <= stop_dist + 10.0) & (perp_p <= (15.0 - 5.0 * t_p))
 
         # 1) Erase wrong-side / double / offscreen tails & thought circles (o o o) in C_neg
-        c_neg_px = (body == 0) & (dist_from_body > 0.0) & (dist_from_body <= 84.0) & in_panel_px & (~c_guard_px) & (~face_core_px)
+        c_neg_px = (body == 0) & (dist_from_body > 0.0) & (dist_from_body <= 80.0) & in_panel_px & (~c_guard_px) & (~face_core_px)
         wrong_mask = np.zeros((rh, rw), dtype=np.uint8)
 
         # 1a) Attached wrong tails (strict neutral white)
@@ -592,45 +591,53 @@ def edit_denoised_tails_local_roi(
             comp = att_wrong_lbls == l_idx
             touches_body = bool((comp & body_touch).any())
             max_d = float(dist_from_body[comp].max())
-            if touches_body and 16 <= area <= max_tail_area and max_d >= 5.0 and max(bw, bh) <= 105:
+            if touches_body and 18 <= area <= max_tail_area and max_d >= 5.0 and max(bw, bh) <= 105:
                 wrong_mask[comp] = 1
 
-        # 1b) Detached small thought-bubble trail dots (o o o) — catches tiny 4px+ dots
-        dot_n, dot_lbls, dot_stats, _ = cv2.connectedComponentsWithStats((dot_bright & c_neg_px).astype(np.uint8), connectivity=8)
-        for l_idx in range(1, dot_n):
-            area = int(dot_stats[l_idx, cv2.CC_STAT_AREA])
-            bw = int(dot_stats[l_idx, cv2.CC_STAT_WIDTH])
-            bh = int(dot_stats[l_idx, cv2.CC_STAT_HEIGHT])
-            comp = dot_lbls == l_idx
+        # 1b) Detached thought-bubble trail dots (o o o) in strict neutral balloon white.
+        #     Require compact round geometry and a dark ink outline on at least 3 sides so thin
+        #     bright skin slits between bangs, ear highlights, and white earrings are never erased.
+        dark_ink_px = lum <= 135.0
+        k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        for l_idx in range(1, att_wrong_n):
+            area = int(att_wrong_stats[l_idx, cv2.CC_STAT_AREA])
+            bw = int(att_wrong_stats[l_idx, cv2.CC_STAT_WIDTH])
+            bh = int(att_wrong_stats[l_idx, cv2.CC_STAT_HEIGHT])
+            if not (28 <= area <= 650 and 6 <= bw <= 34 and 6 <= bh <= 34):
+                continue
+            ar = float(bw) / float(max(1, bh))
+            if not (0.50 <= ar <= 2.0):
+                continue
+            if (float(area) / float(max(1, bw * bh))) < 0.45:
+                continue
+            comp = att_wrong_lbls == l_idx
             if bool((comp & body_touch).any()):
                 continue
             min_d = float(dist_from_body[comp].min())
-            if 4 <= area <= 1100 and min_d <= 82.0 and max(bw, bh) <= 48:
+            if min_d > 62.0:
+                continue
+            x0_d = int(att_wrong_stats[l_idx, cv2.CC_STAT_LEFT])
+            y0_d = int(att_wrong_stats[l_idx, cv2.CC_STAT_TOP])
+            px0, py0 = max(0, x0_d - 4), max(0, y0_d - 4)
+            px1, py1 = min(rw, x0_d + bw + 4), min(rh, y0_d + bh + 4)
+            sub_comp = comp[py0:py1, px0:px1].astype(np.uint8)
+            sub_ring = (cv2.dilate(sub_comp, k_ring) > 0) & (sub_comp == 0)
+            ring_cnt = int(sub_ring.sum())
+            if ring_cnt < 10:
+                continue
+            sub_dark = dark_ink_px[py0:py1, px0:px1] & sub_ring
+            if float(sub_dark.sum()) / float(ring_cnt) < 0.22:
+                continue
+            cy_s = (y0_d - py0) + bh // 2
+            cx_s = (x0_d - px0) + bw // 2
+            sides_dark = (
+                int(sub_dark[:max(1, cy_s), :].any())
+                + int(sub_dark[min(sub_dark.shape[0] - 1, cy_s):, :].any())
+                + int(sub_dark[:, :max(1, cx_s)].any())
+                + int(sub_dark[:, min(sub_dark.shape[1] - 1, cx_s):].any())
+            )
+            if sides_dark >= 3:
                 wrong_mask[comp] = 1
-
-        # 1c) Tiny dark-outlined thought circles sitting on bright white clothes/backgrounds
-        #     (where the white dot blends into white clothing leaving a small dark ring near the balloon)
-        close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-        lum_u8 = np.clip(lum, 0, 255).astype(np.uint8)
-        dark_strokes = ((cv2.morphologyEx(lum_u8, cv2.MORPH_CLOSE, close_k).astype(np.float32) - lum) > 32.0) & (lum < 135.0)
-        near_neg = c_neg_px & (dist_from_body >= 3.0) & (dist_from_body <= 65.0) & (~body_touch)
-        ring_n, ring_lbls, ring_stats, _ = cv2.connectedComponentsWithStats((dark_strokes & near_neg).astype(np.uint8), connectivity=8)
-        for l_idx in range(1, ring_n):
-            area = int(ring_stats[l_idx, cv2.CC_STAT_AREA])
-            bw = int(ring_stats[l_idx, cv2.CC_STAT_WIDTH])
-            bh = int(ring_stats[l_idx, cv2.CC_STAT_HEIGHT])
-            if not (6 <= area <= 320 and 5 <= bw <= 32 and 5 <= bh <= 32):
-                continue
-            ar = float(bw) / float(max(1, bh))
-            if not (0.45 <= ar <= 2.2):
-                continue
-            rx0_r = int(ring_stats[l_idx, cv2.CC_STAT_LEFT])
-            ry0_r = int(ring_stats[l_idx, cv2.CC_STAT_TOP])
-            patch_lum = lum[ry0_r:ry0_r + bh, rx0_r:rx0_r + bw]
-            # Confirm enclosed/center pixel is bright (a hollow white thought circle, not a hair strand)
-            cy_r, cx_r = bh // 2, bw // 2
-            if float(patch_lum[max(0, cy_r - 1):cy_r + 2, max(0, cx_r - 1):cx_r + 2].max()) >= 170.0:
-                wrong_mask[ring_lbls == l_idx] = 1
 
         if int(wrong_mask.sum()) > 0:
             k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
