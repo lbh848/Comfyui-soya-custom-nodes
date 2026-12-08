@@ -1519,26 +1519,18 @@ class SoyaMossSnapRefV2_mdsoya:
 
     def apply(self, model, vae, prompt_json, adapter=DEFAULT_ADAPTER):
         from .soya_illustration_json_v2 import asset_bytes, moss_reference, read_field, read_payload
-        from .soya_moss_attention_routing import MOSS_VAE_ATTACHMENT
-
-        def _with_vae(target_model):
-            if vae is None or target_model is None or not hasattr(target_model, "set_attachments"):
-                return target_model
-            cloned = target_model.clone() if target_model is model else target_model
-            cloned.set_attachments(MOSS_VAE_ATTACHMENT, vae)
-            return cloned
 
         payload = read_payload(prompt_json)
         reference = moss_reference(payload)
         if not reference:
-            return (_with_vae(model),)
+            return (model,)
 
         try:
             strength = float(reference.get("strength", 1.0))
         except (TypeError, ValueError):
             strength = 1.0
         if not math.isfinite(strength) or strength <= 0.0:
-            return (_with_vae(model),)
+            return (model,)
 
         try:
             fidelity = float(reference.get("fidelity", 1.0))
@@ -1583,7 +1575,7 @@ class SoyaMossSnapRefV2_mdsoya:
                 grouped[key][1].append({**entry, "weight": weight})
 
         if not grouped:
-            return (_with_vae(model),)
+            return (model,)
 
         _, matting_dirs = _register_model_folder()
         hook_memory_release()
@@ -1647,7 +1639,7 @@ class SoyaMossSnapRefV2_mdsoya:
                 slots.append(CharacterSlot(display_name, refs, boxes=slot_boxes))
 
         if not slots:
-            return (_with_vae(model),)
+            return (model,)
 
         reader = Reader(
             ad,
@@ -1673,7 +1665,7 @@ class SoyaMossSnapRefV2_mdsoya:
             megapixels,
             background,
         )
-        return (_with_vae(reader.patch(model)),)
+        return (reader.patch(model),)
 
 
 NODE_CLASS_MAPPINGS = {

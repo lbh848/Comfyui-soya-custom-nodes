@@ -1110,11 +1110,6 @@ def register_illustration_v2(class_mappings, display_mappings):
                         bg_i2i = _resolve_bg_i2i(payload, "moss")
                         if bg_i2i is not None:
                             kwargs["_bg_i2i"] = bg_i2i
-                    from .soya_moss_attention_routing import resolve_character_routing
-                    kwargs["_moss_character_routing"] = resolve_character_routing(payload)
-                    dmeta = read_field(payload, "workflow.dialogue_meta")
-                    if isinstance(dmeta, list) and dmeta:
-                        kwargs["_moss_dialogue_meta"] = dmeta
                     from .soya_nag import NAG_KEY, resolve_nag_config
                     nag_config = resolve_nag_config(read_field(payload, NAG_KEY), "moss")
                     if nag_config is not None:
@@ -1223,8 +1218,6 @@ def register_illustration_v2(class_mappings, display_mappings):
                             auto_guard=is_moss_phase_node,
                         )
                 bg_i2i = kwargs.pop("_bg_i2i", None)
-                moss_character_routing = kwargs.pop("_moss_character_routing", "bbox")
-                moss_dialogue_meta = kwargs.pop("_moss_dialogue_meta", None)
                 moss_vae = kwargs.pop("vae", None) if spec["name"] == "SoyaKSamplerV2_moss_mdsoya" else None
                 if bg_i2i is not None:
                     model_opts = getattr(kwargs.get("model"), "model_options", None)
@@ -1262,7 +1255,6 @@ def register_illustration_v2(class_mappings, display_mappings):
                             MOSS_ATTN_MASKS_ATTACHMENT,
                             MOSS_CHAR_TOKENS_META_KEY,
                             MOSS_TEXT_TOKENS_META_KEY,
-                            MOSS_VAE_ATTACHMENT,
                             model_needs_moss_attention_routing,
                             patch_moss_attention_router,
                         )
@@ -1302,25 +1294,6 @@ def register_illustration_v2(class_mappings, display_mappings):
                                     source_model=raw_input_model if cached_masks is None else None,
                                     mask_sink=moss_mask_sink,
                                 )
-                                if (
-                                    is_first_moss_sampler
-                                    and moss_character_routing == "attention"
-                                    and moss_dialogue_meta
-                                    and isinstance(moss_mask_sink, dict)
-                                    and moss_mask_sink.get("router") is not None
-                                ):
-                                    effective_vae = moss_vae
-                                    if effective_vae is None and raw_input_model is not None and hasattr(raw_input_model, "get_attachment"):
-                                        effective_vae = raw_input_model.get_attachment(MOSS_VAE_ATTACHMENT)
-                                    if effective_vae is not None:
-                                        from .soya_moss_tail_guidance import attach_moss_tail_guidance
-                                        kwargs["model"] = attach_moss_tail_guidance(
-                                            kwargs["model"],
-                                            router=moss_mask_sink["router"],
-                                            vae=effective_vae,
-                                            dialogue_meta=moss_dialogue_meta,
-                                            steps=int(kwargs.get("steps") or 5),
-                                        )
                 if spec["base"] != "SoyaFirstSampler_mdsoya":
                     nag_config = kwargs.pop("_nag_config", None)
                     if isinstance(nag_config, dict) and nag_config.get("enabled"):

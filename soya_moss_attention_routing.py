@@ -42,7 +42,6 @@ MOSS_TEXT_TOKENS_META_KEY = "soya_moss_text_tokens"
 MOSS_ATTN_ROUTER_KEY = "soya_moss_attention_router"
 MOSS_ATTN_ROUTER_WRAPPER_KEY = "soya_moss_attention_router"
 MOSS_ATTN_MASKS_ATTACHMENT = "soya_moss_attention_masks"
-MOSS_VAE_ATTACHMENT = "soya_moss_vae_ref"
 
 # 7 evenly spaced mid/late blocks out of MOSSImage's 42 layers give crisp
 # occlusion-aware silhouettes and text-box localization at <0.5s total overhead.
