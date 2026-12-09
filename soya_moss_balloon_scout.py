@@ -71,8 +71,56 @@ _HAIR_COLORS = (
 )
 
 
+_MOSS_CLIP_EXCLUDED_TOP_KEYS = frozenset({"image_size"})
+_MOSS_CLIP_EXCLUDED_SUMMARY_KEYS = frozenset({"canvas"})
+_MOSS_CLIP_EXCLUDED_ITEM_KEYS = frozenset({"name"})
+
+
+def sanitize_moss_layout_for_clip(layout: dict) -> dict:
+    """Return a copy of ``layout`` stripped of non-native routing metadata keys.
+
+    The in-memory ``layout`` dict retains ``image_size``, ``summary.canvas``,
+    and per-item ``name`` keys for Spatial LoRA, SnapRef, attention routing,
+    and balloon scouting. MOSS's native layout prompt schema omits these keys;
+    leaving ``item["name"]`` in the text passed to Qwen3.5 CLIP exposes
+    internal character IDs to the text encoder and lets them leak into rendered
+    speech balloons.
+    """
+    if not isinstance(layout, dict):
+        return layout
+    cleaned: dict[str, Any] = {}
+    for key, value in layout.items():
+        if key in _MOSS_CLIP_EXCLUDED_TOP_KEYS or str(key).startswith("_"):
+            continue
+        if key == "summary" and isinstance(value, dict):
+            cleaned[key] = {
+                sk: sv
+                for sk, sv in value.items()
+                if sk not in _MOSS_CLIP_EXCLUDED_SUMMARY_KEYS and not str(sk).startswith("_")
+            }
+        elif key == "items" and isinstance(value, list):
+            clean_items: list[Any] = []
+            for item in value:
+                if isinstance(item, dict):
+                    clean_items.append({
+                        ik: iv
+                        for ik, iv in item.items()
+                        if ik not in _MOSS_CLIP_EXCLUDED_ITEM_KEYS and not str(ik).startswith("_")
+                    })
+                else:
+                    clean_items.append(item)
+            cleaned[key] = clean_items
+        else:
+            cleaned[key] = value
+    return cleaned
+
+
 def serialize_moss_layout(layout: dict) -> str:
-    return json.dumps(layout, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(
+        sanitize_moss_layout_for_clip(layout),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 def should_run_balloon_scout(payload: Any) -> bool:
