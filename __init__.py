@@ -310,6 +310,11 @@ from .soya_gemma4_vision import register_gemma4_vision
 register_gemma4_vision(NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS)
 # END SOYA GEMMA VISION
 
+# BEGIN SOYA SEE-THROUGH EXPERIMENTAL
+from .soya_see_through import register_see_through
+register_see_through(NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS)
+# END SOYA SEE-THROUGH EXPERIMENTAL
+
 from .soya_moss_spatial_lora import SoyaMossSpatialLoraV2_mdsoya
 NODE_CLASS_MAPPINGS["SoyaMossSpatialLoraV2_mdsoya"] = SoyaMossSpatialLoraV2_mdsoya
 NODE_DISPLAY_NAME_MAPPINGS["SoyaMossSpatialLoraV2_mdsoya"] = "MOSS BBox LoRA (Soya)"

@@ -1,0 +1,6 @@
+﻿{
+    "license":  "Apache-2.0",
+    "scope":  "Inference-only core (layerdiffuse, marigold, utils) vendored with relative imports to avoid sys.modules collisions.",
+    "commit":  "fc4440db7c076518e313f378e28b1504e9886a95",
+    "repository":  "https://github.com/shitagaki-lab/see-through"
+}

@@ -9,3 +9,5 @@ transformers>=5.16
 huggingface-hub>=0.30
 PyYAML
 safetensors>=0.5
+psd-tools>=1.14
+bitsandbytes>=0.49.2
