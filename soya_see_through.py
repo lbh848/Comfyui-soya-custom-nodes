@@ -607,12 +607,132 @@ def _run_marigold_stage(
             torch.cuda.empty_cache()
 
 
+def _remove_small_components(mask_bin: np.ndarray, min_area: int) -> np.ndarray:
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask_bin.astype(np.uint8), connectivity=8)
+    if num_labels <= 1:
+        return mask_bin.astype(bool)
+    keep = np.zeros(mask_bin.shape, dtype=bool)
+    for lbl in range(1, num_labels):
+        if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_area:
+            keep |= labels == lbl
+    return keep
+
+
+def _split_garment_front_back(
+    tag: str,
+    part_info: dict[str, Any],
+    tag2pinfo: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]] | None:
+    """Split a wrap-around garment (e.g. cape + front flap) into front/back layers using Marigold depth.
+
+    Only activates when the garment has significant pixel area strictly in front of overlapping
+    limbs/body parts AND strictly behind overlapping limbs/body parts.
+    """
+    img = part_info["img"]
+    h, w = img.shape[:2]
+    g_mask = part_info["mask"]
+    g_depth = np.nan_to_num(part_info["depth"].astype(np.float32), nan=1.0)
+
+    occluder_bases = ("legwear", "handwear", "footwear", "bottomwear", "topwear")
+    occ_depth = np.full((h, w), np.inf, dtype=np.float32)
+    occ_mask = np.zeros((h, w), dtype=bool)
+    occluders: list[tuple[str, np.ndarray, np.ndarray]] = []
+    for otag, oinfo in tag2pinfo.items():
+        if otag == tag or otag.split("-")[0] not in occluder_bases:
+            continue
+        om = oinfo.get("mask")
+        if om is None or om.shape != (h, w) or not np.any(om & g_mask):
+            continue
+        od = np.nan_to_num(oinfo["depth"].astype(np.float32), nan=1.0)
+        occluders.append((otag, om, od))
+        better = om & (od < occ_depth)
+        occ_depth[better] = od[better]
+        occ_mask |= om
+
+    ov_mask = g_mask & occ_mask
+    if not np.any(ov_mask):
+        return None
+
+    diff = g_depth - occ_depth
+    front_ov = ov_mask & (diff < -0.015)
+    back_ov = ov_mask & (diff > 0.015)
+    min_ov_pixels = max(250, int(0.004 * np.count_nonzero(g_mask)))
+    if int(np.count_nonzero(front_ov)) < min_ov_pixels or int(np.count_nonzero(back_ov)) < min_ov_pixels:
+        return None
+
+    front_d = float(np.median(g_depth[front_ov]))
+    back_d = float(np.median(g_depth[back_ov]))
+    if back_d - front_d < 0.025:
+        return None
+
+    thresh = 0.5 * (front_d + back_d)
+    raw_front = g_mask & np.where(ov_mask, g_depth < occ_depth, g_depth < thresh)
+
+    # Smooth boundary and reassign tiny specks so no garment pixels are dropped
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    front_clean = cv2.morphologyEx(raw_front.astype(np.uint8), cv2.MORPH_CLOSE, kernel)
+    front_clean = cv2.morphologyEx(front_clean, cv2.MORPH_OPEN, kernel)
+    front_mask = (front_clean > 0) & g_mask
+    front_mask = _remove_small_components(front_mask, 150)
+    back_mask = g_mask & (~front_mask)
+    small_back = back_mask & (~_remove_small_components(back_mask, 150))
+    front_mask |= small_back
+    back_mask = g_mask & (~front_mask)
+
+    if int(np.count_nonzero(front_mask)) < min_ov_pixels or int(np.count_nonzero(back_mask)) < min_ov_pixels:
+        return None
+
+    # Soft anti-aliased edge; slightly dilate back layer under front seam to avoid 2.5D parallax gaps
+    front_soft = cv2.GaussianBlur(front_mask.astype(np.float32), (3, 3), sigmaX=0.7, sigmaY=0.7)
+    front_img = img.copy()
+    front_img[..., 3] = np.round(img[..., 3].astype(np.float32) * front_soft).astype(np.uint8)
+
+    seam_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    back_underlap = (cv2.dilate(back_mask.astype(np.uint8), seam_kernel) > 0) & g_mask
+    back_soft = cv2.GaussianBlur(back_underlap.astype(np.float32), (3, 3), sigmaX=0.7, sigmaY=0.7)
+    back_img = img.copy()
+    back_img[..., 3] = np.round(img[..., 3].astype(np.float32) * back_soft).astype(np.uint8)
+
+    front_occ_tags: list[str] = []
+    back_occ_tags: list[str] = []
+    for otag, om, _od in occluders:
+        if int(np.count_nonzero(front_ov & om)) >= 120:
+            front_occ_tags.append(otag)
+        if int(np.count_nonzero(back_ov & om)) >= 120:
+            back_occ_tags.append(otag)
+
+    split_parts = {
+        f"{tag}-front": {
+            "tag": f"{tag}-front",
+            "img": front_img,
+            "depth": g_depth.copy(),
+            "mask": front_img[..., 3] > 10,
+            "xyxy": list(part_info["xyxy"]),
+        },
+        f"{tag}-back": {
+            "tag": f"{tag}-back",
+            "img": back_img,
+            "depth": g_depth.copy(),
+            "mask": back_img[..., 3] > 10,
+            "xyxy": list(part_info["xyxy"]),
+        },
+    }
+    constraints = {
+        "front_tag": f"{tag}-front",
+        "back_tag": f"{tag}-back",
+        "front_occluders": front_occ_tags,
+        "back_occluders": back_occ_tags,
+    }
+    return split_parts, constraints
+
+
 def _assemble_parts(
     *,
     layer_dict: dict[str, np.ndarray],
     depth_map: dict[str, np.ndarray],
     fullpage: np.ndarray,
     tblr_split: bool,
+    garment_fb_split: bool = False,
 ) -> list[dict[str, Any]]:
     h, w = fullpage.shape[:2]
     tag2pinfo: dict[str, dict[str, Any]] = {}
@@ -632,6 +752,18 @@ def _assemble_parts(
             "mask": mask,
             "xyxy": [0, 0, w, h],
         }
+
+    garment_constraints: list[dict[str, Any]] = []
+    if garment_fb_split:
+        for gtag in ("topwear", "bottomwear"):
+            if gtag not in tag2pinfo:
+                continue
+            res = _split_garment_front_back(gtag, tag2pinfo[gtag], tag2pinfo)
+            if res is not None:
+                split_parts, constraints = res
+                tag2pinfo.pop(gtag)
+                tag2pinfo.update(split_parts)
+                garment_constraints.append(constraints)
 
     if tblr_split:
         for split_tag in ("handwear", "eyewhite", "irides", "eyelash", "eyebrow", "ears"):
@@ -710,6 +842,34 @@ def _assemble_parts(
         if el and eb and eb["depth_median"] >= el["depth_median"]:
             eb["depth_median"] = el["depth_median"] - 0.0005
 
+    # Enforce depth ordering for front/back split garments relative to overlapping limbs
+    for gc_item in garment_constraints:
+        f_part = finalized.get(gc_item["front_tag"])
+        b_part = finalized.get(gc_item["back_tag"])
+        if f_part and gc_item["front_occluders"]:
+            occ_depths = [
+                finalized[k]["depth_median"]
+                for k in finalized
+                if k.split("-")[0] in gc_item["front_occluders"]
+            ]
+            if occ_depths:
+                min_occ = min(occ_depths)
+                if f_part["depth_median"] >= min_occ:
+                    f_part["depth_median"] = min_occ - 0.005
+        if b_part and gc_item["back_occluders"]:
+            occ_depths = [
+                finalized[k]["depth_median"]
+                for k in finalized
+                if k.split("-")[0] in gc_item["back_occluders"]
+            ]
+            if occ_depths:
+                max_occ = max(occ_depths)
+                if b_part["depth_median"] <= max_occ:
+                    b_part["depth_median"] = max_occ + 0.005
+            back_hair = finalized.get("back hair")
+            if back_hair and b_part["depth_median"] >= back_hair["depth_median"]:
+                b_part["depth_median"] = max(max_occ + 0.002 if occ_depths else 0.9, back_hair["depth_median"] - 0.005)
+
     ordered = sorted(
         finalized.values(),
         key=lambda item: float(item["depth_median"]) if np.isfinite(item["depth_median"]) else 1.0,
@@ -738,6 +898,7 @@ class SoyaSeeThroughDecompose_mdsoya:
             "optional": {
                 "image": ("IMAGE",),
                 "mask": ("MASK",),
+                "garment_fb_split": ("BOOLEAN", {"default": False}),
             },
         }
 
@@ -766,6 +927,7 @@ class SoyaSeeThroughDecompose_mdsoya:
         job_id: str = "",
         image: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
+        garment_fb_split: bool = False,
     ):
         if isinstance(prompt_json, str) and prompt_json.strip():
             input_rgba = _decode_prompt_json_rgba(prompt_json)
@@ -822,6 +984,7 @@ class SoyaSeeThroughDecompose_mdsoya:
             depth_map=depth_map,
             fullpage=fullpage,
             tblr_split=bool(tblr_split),
+            garment_fb_split=bool(garment_fb_split),
         )
 
         safe_job = _safe_segment(job_id, f"st_{uuid.uuid4().hex[:12]}")
@@ -878,6 +1041,7 @@ class SoyaSeeThroughDecompose_mdsoya:
             "steps": int(steps),
             "seed": int(seed),
             "tblr_split": bool(tblr_split),
+            "garment_fb_split": bool(garment_fb_split),
             "source_file": "source.png",
             "preview_file": "preview.png",
             "psd_file": "result.psd",
