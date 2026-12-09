@@ -7,6 +7,7 @@ quantized checkpoints, and writes a structured layer bundle + layered PSD.
 from __future__ import annotations
 
 import gc
+import io
 import json
 import os
 import re
@@ -17,11 +18,13 @@ from typing import Any
 import cv2
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 
 import comfy.model_management as mm
 import comfy.utils
 import folder_paths
+
+from .soya_illustration_json_v2 import asset_bytes
 
 from .third_party.see_through.blockswap import KDiffusionStableDiffusionXLPipelineBlockSwap
 from .third_party.see_through.modules.layerdiffuse.diffusers_kdiffusion_sdxl import (
@@ -284,6 +287,22 @@ def _finalize_part(tag: str, part_dict: dict[str, Any]) -> dict[str, Any] | None
     }
 
 
+SEETHROUGH_SCHEMA = "soya.seethrough.v1"
+
+
+def _decode_prompt_json_rgba(prompt_json: str) -> np.ndarray:
+    payload = json.loads(prompt_json)
+    if not isinstance(payload, dict) or payload.get("schema") != SEETHROUGH_SCHEMA:
+        raise ValueError(f"Expected a {SEETHROUGH_SCHEMA} JSON request.")
+    asset = payload.get("image")
+    if not isinstance(asset, dict) or not all(k in asset for k in ("encoding", "data", "sha256")):
+        raise ValueError("See-through JSON request requires image.encoding, image.data, and image.sha256.")
+    raw = asset_bytes({"assets": {"image": asset}}, "image")
+    with Image.open(io.BytesIO(raw)) as source:
+        rgba = ImageOps.exif_transpose(source).convert("RGBA")
+        return np.array(rgba, dtype=np.uint8)
+
+
 def _tensor_to_rgba(image: torch.Tensor, mask: torch.Tensor | None = None) -> np.ndarray:
     arr = image[0].detach().cpu().numpy()
     arr = np.clip(arr * 255.0, 0, 255).round().astype(np.uint8)
@@ -497,7 +516,6 @@ def _run_marigold_stage(
         marigold_pipe.set_progress_bar_config(disable=True)
 
         img_list: list[np.ndarray] = []
-        exist_list: list[str] = []
         empty_array = np.zeros((src_h, src_w, 4), dtype=np.uint8)
         blended_alpha = np.zeros((src_h, src_w), dtype=np.float32)
         compose_list = {
@@ -507,60 +525,77 @@ def _run_marigold_stage(
 
         for tag in VALID_BODY_PARTS_V2:
             if tag in layer_dict:
-                img = layer_dict[tag]
-            elif tag in compose_list:
-                sub_imgs = [layer_dict[t] for t in compose_list[tag] if t in layer_dict]
-                if not sub_imgs:
-                    img = empty_array
-                else:
-                    img = img_alpha_blending(sub_imgs, premultiplied=False, final_size=(src_h, src_w))
+                tag_arr = layer_dict[tag].copy()
+                tag_arr[..., -1][tag_arr[..., -1] < 15] = 0
+                img_list.append(tag_arr)
             else:
-                img = empty_array
+                img_list.append(empty_array)
 
-            if np.any(img[..., -1] > 15):
-                exist_list.append(tag)
-                blended_alpha = np.maximum(blended_alpha, img[..., -1].astype(np.float32) / 255.0)
-                if src_rescaled:
-                    img_list.append(smart_resize(img, (res_depth[1], res_depth[0])))
-                else:
-                    img_list.append(img)
+        compose_dict: dict[str, dict[str, list[Any]]] = {}
+        for comp_tag, sub_tags in compose_list.items():
+            imlist: list[np.ndarray] = []
+            taglist: list[str] = []
+            for sub_tag in sub_tags:
+                if sub_tag in layer_dict:
+                    sub_arr = layer_dict[sub_tag].copy()
+                    sub_arr[..., -1][sub_arr[..., -1] < 15] = 0
+                    imlist.append(sub_arr)
+                    taglist.append(sub_tag)
+            if imlist:
+                composed = img_alpha_blending(imlist, premultiplied=False, final_size=(src_h, src_w))
+                img_list[VALID_BODY_PARTS_V2.index(comp_tag)] = composed
+                compose_dict[comp_tag] = {"taglist": taglist, "imlist": imlist}
 
-        if not img_list:
-            return {}
+        for img in img_list:
+            blended_alpha += img[..., -1].astype(np.float32) / 255.0
 
         fullpage_for_depth = fullpage.copy()
-        fullpage_for_depth[..., -1] = np.round(np.clip(blended_alpha * 255.0, 0, 255)).astype(np.uint8)
-        if src_rescaled:
-            fullpage_for_depth = smart_resize(fullpage_for_depth, (res_depth[1], res_depth[0]))
+        fullpage_for_depth[..., -1] = np.clip(blended_alpha, 0.0, 1.0).__mul__(255.0).astype(np.uint8)
         img_list.append(fullpage_for_depth)
 
-        gen = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(seed)
+        img_list_input = [smart_resize(im, res_depth) for im in img_list] if src_rescaled else img_list
+
+        seed_everything(seed)
+        gen_device = "cuda" if torch.cuda.is_available() else "cpu"
+        gen = torch.Generator(device=gen_device).manual_seed(seed)
         pipe_out = marigold_pipe(
-            img_list,
-            denoising_steps=4,
-            ensemble_size=1,
-            processing_res=0,
-            match_input_res=False,
-            batch_size=0,
             color_map=None,
-            show_progress_bar=False,
-            resample_method="bilinear",
+            img_list=img_list_input,
             generator=gen,
-            prompt_list=exist_list,
         )
-        depths = pipe_out.depth_np
+        depths = pipe_out.depth_tensor.to(device="cpu", dtype=torch.float32).numpy()
         if depths.ndim == 2:
             depths = depths[None]
 
-        depth_map: dict[str, np.ndarray] = {}
-        for tag, depth in zip(exist_list, depths):
+        depth_pred: list[np.ndarray] = []
+        for d in depths:
+            d = np.nan_to_num(d.astype(np.float32), nan=1.0)
             if src_rescaled:
-                depth = cv2.resize(depth.astype(np.float32), (src_w, src_h), interpolation=cv2.INTER_LINEAR)
-            depth = np.nan_to_num(depth.astype(np.float32), nan=1.0)
-            if tag in compose_list:
-                for sub_tag in compose_list[tag]:
-                    if sub_tag in layer_dict:
-                        depth_map[sub_tag] = depth
+                d = smart_resize(d, (src_h, src_w)).astype(np.float32)
+            depth_pred.append(np.clip(d, 0.0, 1.0))
+
+        depth_map: dict[str, np.ndarray] = {}
+        for idx, depth in enumerate(depth_pred[: len(VALID_BODY_PARTS_V2)]):
+            tag = VALID_BODY_PARTS_V2[idx]
+            if tag in compose_dict:
+                seen_mask = np.zeros((src_h, src_w), dtype=bool)
+                for sub_tag, sub_im in zip(
+                    compose_dict[tag]["taglist"][::-1],
+                    compose_dict[tag]["imlist"][::-1],
+                ):
+                    mask_local = sub_im[..., -1] > 15
+                    mask_invis = np.bitwise_and(seen_mask, mask_local)
+                    depth_local = np.ones((src_h, src_w), dtype=np.float32)
+                    depth_local[mask_local] = depth[mask_local]
+                    if np.any(mask_invis):
+                        vis_mask = np.bitwise_and(mask_local, np.bitwise_not(mask_invis))
+                        if np.any(vis_mask):
+                            vals = depth[vis_mask]
+                            finite = vals[np.isfinite(vals)]
+                            if finite.size > 0:
+                                depth_local[mask_invis] = float(np.median(finite))
+                    seen_mask = np.bitwise_or(seen_mask, mask_local)
+                    depth_map[sub_tag] = depth_local
             else:
                 depth_map[tag] = depth
         pbar.update(1)
@@ -688,7 +723,7 @@ class SoyaSeeThroughDecompose_mdsoya:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "image": ("IMAGE",),
+                "prompt_json": ("STRING", {"default": "", "multiline": True}),
                 "model_precision": (["bf16", "nf4"], {"default": "bf16"}),
                 "layerdiff_dir": ("STRING", {"default": "seethroughv0.0.2_layerdiff3d"}),
                 "depth_dir": ("STRING", {"default": "seethroughv0.0.1_marigold"}),
@@ -701,9 +736,14 @@ class SoyaSeeThroughDecompose_mdsoya:
                 "job_id": ("STRING", {"default": ""}),
             },
             "optional": {
+                "image": ("IMAGE",),
                 "mask": ("MASK",),
             },
         }
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("nan")
 
     RETURN_TYPES = ("IMAGE", "STRING")
     RETURN_NAMES = ("preview", "result_json")
@@ -713,7 +753,7 @@ class SoyaSeeThroughDecompose_mdsoya:
 
     def decompose(
         self,
-        image: torch.Tensor,
+        prompt_json: str = "",
         model_precision: str = "bf16",
         layerdiff_dir: str = "seethroughv0.0.2_layerdiff3d",
         depth_dir: str = "seethroughv0.0.1_marigold",
@@ -724,8 +764,19 @@ class SoyaSeeThroughDecompose_mdsoya:
         memory_mode: str = "auto",
         tblr_split: bool = True,
         job_id: str = "",
+        image: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
     ):
+        if isinstance(prompt_json, str) and prompt_json.strip():
+            input_rgba = _decode_prompt_json_rgba(prompt_json)
+            del prompt_json
+        elif image is not None:
+            input_rgba = _tensor_to_rgba(image, mask=mask)
+        else:
+            raise ValueError(
+                "Provide a soya.seethrough.v1 JSON payload in prompt_json or connect an IMAGE input."
+            )
+
         precision = "nf4" if str(model_precision).lower() == "nf4" else "bf16"
         default_ld, default_dp = DEFAULT_DIRS[precision]
         ld_path = _resolve_local_model_dir(layerdiff_dir, default_ld)
@@ -738,7 +789,6 @@ class SoyaSeeThroughDecompose_mdsoya:
 
         pbar = comfy.utils.ProgressBar(5)
         seed_everything(int(seed))
-        input_rgba = _tensor_to_rgba(image, mask=mask)
 
         print(
             f"[Soya:SeeThrough] Starting decomposition: precision={precision}, "
@@ -775,7 +825,8 @@ class SoyaSeeThroughDecompose_mdsoya:
         )
 
         safe_job = _safe_segment(job_id, f"st_{uuid.uuid4().hex[:12]}")
-        out_root = Path(folder_paths.get_output_directory()) / "soya_seethrough" / safe_job
+        subfolder = f"soya_seethrough/{safe_job}"
+        out_root = Path(folder_paths.get_temp_directory()) / "soya_seethrough" / safe_job
         layers_dir = out_root / "layers"
         layers_dir.mkdir(parents=True, exist_ok=True)
 
@@ -815,6 +866,8 @@ class SoyaSeeThroughDecompose_mdsoya:
 
         manifest = {
             "job_id": safe_job,
+            "storage_type": "temp",
+            "subfolder": subfolder,
             "output_dir": str(out_root),
             "width": int(canvas_w),
             "height": int(canvas_h),

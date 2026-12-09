@@ -554,8 +554,8 @@ class MarigoldDepthPipeline(DiffusionPipeline):
         """
 
         is_3d = isinstance(self.unet, UNetFrameConditionModel)
-        device = self.device
-        # rgb_in = rgb_in.to(device)
+        device = cond_latent.device
+        latent_dtype = cond_latent.dtype
 
         # Set timesteps
         self.scheduler.set_timesteps(num_inference_steps, device=device)
@@ -566,11 +566,12 @@ class MarigoldDepthPipeline(DiffusionPipeline):
         b, c, h, w = cond_latent.shape
 
         # Noisy latent for outputs
+        gen = generator if (generator is None or generator.device == device) else None
         target_latent = torch.randn(
             (b, 4, h, w),
             device=device,
-            dtype=self.unet.dtype,
-            generator=generator,
+            dtype=latent_dtype,
+            generator=gen,
         )  # [B, 4, h, w]
 
         # Batched empty text embedding
@@ -578,11 +579,10 @@ class MarigoldDepthPipeline(DiffusionPipeline):
             self.encode_empty_text()
         batch_empty_text_embed = self.empty_text_embed.repeat(
             (b, 1, 1)
-        ).to(device)  # [B, 2, 1024]
+        ).to(device=device, dtype=latent_dtype)  # [B, 2, 1024]
 
         iterable = enumerate(timesteps)
 
-        batch_empty_text_embed = batch_empty_text_embed.to(device=target_latent.device, dtype=target_latent.dtype)
         with self.progress_bar(total=num_inference_steps) as progress_bar:
             for i, t in iterable:
                 unet_input = torch.cat(
@@ -602,7 +602,7 @@ class MarigoldDepthPipeline(DiffusionPipeline):
 
                 # compute the previous noisy sample x_t -> x_t-1
                 target_latent = self.scheduler.step(
-                    noise_pred, t, target_latent, generator=generator
+                    noise_pred, t, target_latent, generator=gen
                 ).prev_sample
                 progress_bar.update()
 

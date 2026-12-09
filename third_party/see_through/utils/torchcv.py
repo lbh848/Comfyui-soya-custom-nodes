@@ -16,7 +16,9 @@ def build_alpha_pyramid_torch(argb_tensor, dk=1.2):
         if min(H, W) == 1:
             break
 
-        argb_tensor = torch.nn.functional.interpolate(argb_tensor, (int(W / dk), int(H / dk)), align_corners=False, mode='bilinear')
+        argb_tensor = torch.nn.functional.interpolate(
+            argb_tensor, (max(1, int(H / dk)), max(1, int(W / dk))), align_corners=False, mode='bilinear'
+        )
 
     return pyramid[::-1]
 
@@ -43,7 +45,7 @@ def pad_rgb_torch(argb_tensor, return_format='rgb', input_format='argb'):
         layer_c = argb_tensor[:, 1:]
         layer_a = argb_tensor[:, :1]
         b, c, layer_h, layer_w = layer_c.shape
-        fg = torch.nn.functional.interpolate(fg, (layer_w, layer_h), align_corners=False, mode='bilinear')
+        fg = torch.nn.functional.interpolate(fg, (layer_h, layer_w), align_corners=False, mode='bilinear')
         # fg = cv2.resize(fg, (layer_w, layer_h), interpolation=cv2.INTER_LINEAR)
         fg = layer_c + fg * (1.0 - layer_a)
 
@@ -105,7 +107,7 @@ def cluster_inpaint_part(depth, mask, img, inpaint='lama',**kwargs):
         extracted_parts.append({
             'img': np.concatenate([rgb, imask[..., None]], axis=-1),
             # 'depth_median': cluster.cluster_centers_[ii] * (dmax - dmin + 1e-6) + dmin
-            'depth_median': np.median(depth[to_mask]),
+            'depth_median': float(np.median(depth[to_mask])) if np.any(to_mask) else 1.0,
             'depth': d.astype(np.float32) / 255. * (dmax - dmin + 1e-6) + dmin
         })
 
@@ -135,11 +137,12 @@ def cluster_inpaint_part(depth, mask, img, inpaint='lama',**kwargs):
         else:
             alpha = inpaint_method(alpha, imask)
         # d = inpaint_method(d, imask)
-        d[imask > 127] = np.median(d[valid_mask])
+        if np.any(valid_mask):
+            d[imask > 127] = np.median(d[valid_mask])
 
     to_mask = labels == i2c[-1]
     extracted_parts.append({'img': np.concatenate([rgb, alpha[..., None]], axis=-1), 
-        'depth_median': np.median(depth[to_mask]),
+        'depth_median': float(np.median(depth[to_mask])) if np.any(to_mask) else 1.0,
         'depth': d.astype(np.float32) / 255. * (dmax - dmin + 1e-6) + dmin
         }
     )
