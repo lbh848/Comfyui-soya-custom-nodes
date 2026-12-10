@@ -811,18 +811,30 @@ def _choose_balloon_box(
                             0.0,
                         )
 
+                    # Discourage parking horizontally dead-center between two facing
+                    # characters (independent of vertical height differences), which
+                    # causes MOSS to draw double tails pointing to both sides.
+                    if abs(ox - scx) >= 0.16 and abs(oy - scy) <= 0.34:
+                        between_pair = ((cx_g - scx) * (cx_g - ox)) < 0.0
+                        dx_spk = np.abs(cx_g - scx)
+                        dx_other = np.abs(cx_g - ox)
+                        between_gap = np.maximum(0.0, (dx_spk + 0.14) - dx_other)
+                        cost = cost + np.where(between_pair, between_gap * 42.0, 0.0)
+
                     # Keep tail path clear of non-speakers' heads.
                     d_seg = _point_to_segment_dist_grid(ox, oy, nx, ny, scx, scy)
                     if math.hypot(ox - scx, oy - scy) > 0.09:
                         cost = cost + np.maximum(0.0, 0.095 - d_seg) * 40.0
 
-                # Strict center-based Voronoi ownership barrier: balloon center must stay
-                # closer to the speaker than to any non-speaker (avoids wide-box corner
-                # false positives when a hunched speaker sits lower than taller neighbors).
+                # Strict center-based Voronoi ownership barrier with a midline buffer:
+                # keep balloons unambiguously on the speaker's side (avoiding the
+                # dead-center equidistant zone that causes double tails) while never
+                # penalizing wide-box corners on a hunched speaker's own headroom.
+                midline_gap = (d_center_spk + 0.065) - min_d_center_other
                 cost = cost + np.where(
                     min_d_center_other < d_center_spk,
                     18.0 + (d_center_spk - min_d_center_other) * 32.0,
-                    0.0,
+                    np.maximum(0.0, midline_gap) * 110.0,
                 )
                 cost = cost + np.maximum(0.0, (d_spk + 0.065) - min_d_other) * 5.5
 
@@ -933,6 +945,24 @@ def _rewrite_balloon_tail_caption(
     return cleaned + clause + "."
 
 
+def _is_panel_boundary_item(item: Any) -> bool:
+    """Return True only for panel-region headers or ink dividers, never scene props.
+
+    MOSS layouts emit both panel containers and in-panel props with ``label == 'object'``.
+    Treating a prop (e.g. a porcelain jar or teacup placed between ``character`` and
+    ``text`` items) as a panel boundary blinds the scout to all other characters in
+    that panel, dropping ``other_infos`` and letting balloons drift to the midline.
+    """
+    if not isinstance(item, dict) or str(item.get("label") or "").strip().lower() != "object":
+        return False
+    cap = str(item.get("caption") or "").lower()
+    if "is a distinct scene region" in cap or "ink rule separating" in cap:
+        return True
+    if re.match(r"^\s*panel\s+\d+\s*(?:frame|region)\s*:", cap):
+        return True
+    return False
+
+
 def _resolve_panel_character_item_indices(
     items: Sequence[Any],
     text_orig_idx: int,
@@ -973,23 +1003,27 @@ def _resolve_panel_character_item_indices(
         return speaker_item_idx, [int(i) for i in all_char_item_indices]
 
     # For structured panels, collect the character items in the same panel group
-    # (between the preceding object/panel item and the next object/panel item).
-    start = 0
-    for idx in range(min(text_orig_idx, len(items)) - 1, -1, -1):
-        it = items[idx]
-        if isinstance(it, dict) and str(it.get("label") or "").strip().lower() == "object":
-            start = idx + 1
-            break
-    end = len(items)
-    for idx in range(min(text_orig_idx, len(items)), len(items)):
-        it = items[idx]
-        if isinstance(it, dict) and str(it.get("label") or "").strip().lower() == "object":
-            end = idx
-            break
-    panel_indices = [
-        idx for idx in range(start, end)
-        if idx in valid_char_set
-    ]
+    # (between the preceding panel-region header and the next panel-region header
+    # or ink divider, skipping in-panel prop items).
+    has_panel_headers = any(_is_panel_boundary_item(it) for it in items)
+    if has_panel_headers:
+        start = 0
+        for idx in range(min(text_orig_idx, len(items)) - 1, -1, -1):
+            if _is_panel_boundary_item(items[idx]):
+                start = idx + 1
+                break
+        end = len(items)
+        for idx in range(min(text_orig_idx, len(items)), len(items)):
+            if _is_panel_boundary_item(items[idx]):
+                end = idx
+                break
+        panel_indices = [
+            idx for idx in range(start, end)
+            if idx in valid_char_set
+        ]
+    else:
+        panel_indices = [int(i) for i in all_char_item_indices]
+
     if speaker_item_idx is not None and speaker_item_idx not in panel_indices:
         panel_indices.append(speaker_item_idx)
     if not panel_indices:
