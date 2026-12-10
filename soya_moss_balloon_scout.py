@@ -544,6 +544,66 @@ def _point_to_segment_dist_grid(
     return np.hypot(px - cx, py - cy)
 
 
+def _build_size_candidates(
+    *,
+    orig_bw: float,
+    orig_bh: float,
+    max_bw: float,
+    max_bh: float,
+    pw: float,
+    ph: float,
+    num_panel_chars: int,
+    is_fullpage_free: bool,
+    balloon_text: str,
+    img_w: float,
+    img_h: float,
+) -> list[tuple[float, float, float]]:
+    """Build (bw, bh, bias) candidate sizes, adding compact widths for short lines."""
+    base_bw = min(orig_bw, max_bw)
+    base_bh = min(orig_bh, max_bh)
+    candidates: list[tuple[float, float, float]] = [(base_bw, base_bh, 0.0)]
+
+    def _add(cand_bw: float, cand_bh: float, bias: float) -> None:
+        bw = min(max_bw, max(0.06, cand_bw))
+        bh = min(max_bh, max(0.04, cand_bh))
+        # Keep balloons horizontally oriented (wider than tall in pixels).
+        min_horiz_bw = min(max_bw, (bh * img_h * 1.12) / max(16.0, img_w))
+        bw = max(bw, min_horiz_bw)
+        if bw >= base_bw - 0.015:
+            return
+        for ex_bw, ex_bh, _ in candidates:
+            if abs(ex_bw - bw) < 0.015 and abs(ex_bh - bh) < 0.015:
+                return
+        candidates.append((bw, bh, bias))
+
+    text = str(balloon_text or "").strip()
+    if text:
+        eff_chars = sum(
+            1.0 if ord(ch) > 0x2E7F else (0.35 if ch.isspace() else 0.58)
+            for ch in text
+        )
+        if eff_chars <= 10.0:
+            # Single-line compact fit and tighter two-line fit for short utterances.
+            px_w1 = max(165.0, min(285.0, eff_chars * 27.0 + 68.0))
+            _add(px_w1 / max(16.0, img_w), base_bh, 0.06)
+            px_w2 = max(148.0, min(230.0, (eff_chars * 0.56) * 29.0 + 62.0))
+            _add(px_w2 / max(16.0, img_w), min(max_bh, max(base_bh, base_bh * 1.15)), 0.14)
+        elif eff_chars <= 20.0:
+            px_w = max(210.0, min(360.0, (eff_chars * 0.56) * 28.0 + 68.0))
+            _add(px_w / max(16.0, img_w), min(max_bh, max(base_bh, base_bh * 1.10)), 0.08)
+
+    if num_panel_chars >= 2 and orig_bw > pw * 0.34:
+        narrow_bw = max(pw * 0.24, orig_bw * 0.84)
+        narrow_bh = max(orig_bh * 0.92, min(ph * 0.28, orig_bh * 1.04))
+        _add(narrow_bw, narrow_bh, 0.05)
+    if is_fullpage_free and orig_bw > 0.30:
+        compact_bw = max(0.22, orig_bw * 0.72)
+        compact_bh = max(orig_bh * 1.12, 0.09)
+        _add(compact_bw, compact_bh, 0.08)
+
+    return candidates
+
+
 def _choose_balloon_box(
     *,
     weights_np: np.ndarray,
@@ -556,6 +616,9 @@ def _choose_balloon_box(
     speaker_key: Any,
     wants_tail: bool,
     prev_balloon_center: Optional[tuple[float, float]],
+    balloon_text: str = "",
+    img_w: float = 1024.0,
+    img_h: float = 1024.0,
 ) -> list[float]:
     """Find the lowest-cost non-colliding balloon bbox inside ``panel_bbox``."""
     _, H, W = weights_np.shape
@@ -638,19 +701,19 @@ def _choose_balloon_box(
     sat_occ = _box_integral(occ_all)
     sat_blk = _box_integral(blocked)
 
-    size_candidates: list[tuple[float, float, float]] = [
-        (min(orig_bw, max_bw), min(orig_bh, max_bh), 0.0),
-    ]
-    if len(panel_chars) >= 2 and orig_bw > pw * 0.34:
-        narrow_bw = min(max_bw, max(pw * 0.24, orig_bw * 0.84))
-        narrow_bh = min(max_bh, max(orig_bh * 0.92, min(ph * 0.28, orig_bh * 1.04)))
-        if narrow_bw < orig_bw - 0.015:
-            size_candidates.append((narrow_bw, narrow_bh, 0.05))
-    if is_fullpage_free and orig_bw > 0.30:
-        compact_bw = min(max_bw, max(0.22, orig_bw * 0.72))
-        compact_bh = min(max_bh, max(orig_bh * 1.12, 0.09))
-        if compact_bw < orig_bw - 0.02:
-            size_candidates.append((compact_bw, compact_bh, 0.08))
+    size_candidates = _build_size_candidates(
+        orig_bw=orig_bw,
+        orig_bh=orig_bh,
+        max_bw=max_bw,
+        max_bh=max_bh,
+        pw=pw,
+        ph=ph,
+        num_panel_chars=len(panel_chars),
+        is_fullpage_free=is_fullpage_free,
+        balloon_text=balloon_text,
+        img_w=img_w,
+        img_h=img_h,
+    )
 
     best_score = float("inf")
     best_box = list(orig_box)
@@ -703,25 +766,64 @@ def _choose_balloon_box(
             cost = cost + np.where(below_head & (occ_grid > 0.20), 4.5 + occ_grid * 4.0, 0.0)
             cost = cost + np.where(below_head, 1.4, 0.0)
 
-            # Avoid ambiguity & double tails: stay closer to speaker than to non-speakers,
-            # and avoid straddling a non-speaker's head or routing through a bystander.
+            # Avoid ambiguity & wrong-speaker attribution: enforce strict speaker
+            # ownership barriers stronger than below-head/torso overlap so a balloon
+            # never steals a non-speaker's headroom or jumps across another character.
             if other_infos:
+                d_center_spk = np.hypot(cx_g - scx, cy_g - scy)
                 min_d_other = np.full_like(d_spk, 10.0)
+                min_d_center_other = np.full_like(d_center_spk, 10.0)
                 for oi in other_infos:
                     ox = float(oi["head_cx"])
                     oy = float(oi["head_cy"])
+                    ohx0, ohy0, ohx1, ohy1 = (float(v) for v in oi["head_box"])
                     onx = np.clip(ox, x0_g, x1_g)
                     ony = np.clip(oy, y0_g, y1_g)
                     d_o = np.hypot(ox - onx, oy - ony)
+                    d_co = np.hypot(cx_g - ox, cy_g - oy)
                     min_d_other = np.minimum(min_d_other, d_o)
+                    min_d_center_other = np.minimum(min_d_center_other, d_co)
 
-                    over_other_x = (x0_g <= ox) & (ox <= x1_g) & (d_o < 0.18)
-                    cost = cost + np.where(over_other_x, 2.4, 0.0)
+                    # Proportional barrier against covering a non-speaker's actual face core
+                    # (avoid binary step penalties on tiny grazes near inflated shoulder edges).
+                    ohy0_face = ohy0 + (ohy1 - ohy0) * 0.25
+                    inter_w = np.maximum(0.0, np.minimum(x1_g, ohx1) - np.maximum(x0_g, ohx0))
+                    inter_h = np.maximum(0.0, np.minimum(y1_g, ohy1) - np.maximum(y0_g, ohy0_face))
+                    other_face_area = max(1e-6, (ohx1 - ohx0) * (ohy1 - ohy0_face))
+                    face_hit_frac = (inter_w * inter_h) / other_face_area
+                    cost = cost + np.where(face_hit_frac > 0.08, 12.0 + face_hit_frac * 28.0, 0.0)
 
+                    # Strongly discourage straddling directly above/near a non-speaker.
+                    over_other_x = (x0_g <= ox) & (ox <= x1_g) & (d_o < 0.20)
+                    cost = cost + np.where(
+                        over_other_x,
+                        np.where(d_co < d_center_spk + 0.05, 14.0, 4.0),
+                        0.0,
+                    )
+
+                    # Hard barrier against jumping past a bystander horizontally in the
+                    # same visual band so the bystander sits between balloon and speaker.
+                    if abs(oy - scy) < 0.28 and abs(ox - scx) > 0.09:
+                        crossed_other = ((cx_g - ox) * (scx - ox)) < 0.0
+                        cost = cost + np.where(
+                            crossed_other,
+                            24.0 + np.abs(cx_g - ox) * 35.0,
+                            0.0,
+                        )
+
+                    # Keep tail path clear of non-speakers' heads.
                     d_seg = _point_to_segment_dist_grid(ox, oy, nx, ny, scx, scy)
                     if math.hypot(ox - scx, oy - scy) > 0.09:
-                        cost = cost + np.maximum(0.0, 0.085 - d_seg) * 22.0
+                        cost = cost + np.maximum(0.0, 0.095 - d_seg) * 40.0
 
+                # Strict center-based Voronoi ownership barrier: balloon center must stay
+                # closer to the speaker than to any non-speaker (avoids wide-box corner
+                # false positives when a hunched speaker sits lower than taller neighbors).
+                cost = cost + np.where(
+                    min_d_center_other < d_center_spk,
+                    18.0 + (d_center_spk - min_d_center_other) * 32.0,
+                    0.0,
+                )
                 cost = cost + np.maximum(0.0, (d_spk + 0.065) - min_d_other) * 5.5
 
             if is_fullpage_free:
@@ -1079,6 +1181,9 @@ def plan_balloons_from_silhouettes(
             speaker_key=active_speaker_key,
             wants_tail=wants_tail,
             prev_balloon_center=prev_center,
+            balloon_text=str(item.get("text") or ""),
+            img_w=img_w,
+            img_h=img_h,
         )
         prior_boxes.append(new_box)
 
