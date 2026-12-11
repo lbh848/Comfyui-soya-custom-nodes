@@ -72,6 +72,17 @@ def release_detector_gpu() -> None:
         log.debug("[FACE_TRACK] Offloaded GPU detector to CPU")
 
 
+def _hook_installed(fn, attr: str) -> bool:
+    """True when our wrapper exists anywhere in the current hook chain."""
+    seen = set()
+    while fn is not None and id(fn) not in seen:
+        if getattr(fn, attr, False):
+            return True
+        seen.add(id(fn))
+        fn = getattr(fn, "_orig", None)
+    return False
+
+
 def hook_memory_release() -> bool:
     """Ensure ComfyUI memory cleanup also offloads the cached GPU face detector."""
     try:
@@ -80,7 +91,10 @@ def hook_memory_release() -> bool:
         return False
     for name in ("unload_all_models", "soft_empty_cache"):
         orig = getattr(mm, name, None)
-        if orig is None or getattr(orig, "_soya_face_tracking_hooked", False):
+        # Other Soya modules wrap the same ComfyUI functions. Checking only the
+        # current head would let two modules re-wrap each other's wrapper on
+        # every run until unload_all_models exceeds the recursion limit.
+        if orig is None or _hook_installed(orig, "_soya_face_tracking_hooked"):
             continue
 
         def wrapped(*args, _orig=orig, _name=name, **kwargs):

@@ -1389,6 +1389,17 @@ class Reader:
 # Memory release hook (ComfyUI unload_all_models / soft_empty_cache)
 # ---------------------------------------------------------------------------
 
+def _hook_installed(fn, attr: str) -> bool:
+    """True when our wrapper exists anywhere in the current hook chain."""
+    seen = set()
+    while fn is not None and id(fn) not in seen:
+        if getattr(fn, attr, False):
+            return True
+        seen.add(id(fn))
+        fn = getattr(fn, "_orig", None)
+    return False
+
+
 def hook_memory_release() -> bool:
     try:
         import comfy.model_management as mm
@@ -1396,7 +1407,10 @@ def hook_memory_release() -> bool:
         return False
     for name in ("unload_all_models", "soft_empty_cache"):
         orig = getattr(mm, name, None)
-        if orig is None or getattr(orig, "_snapref_moss_hooked", False):
+        # Other Soya modules wrap the same ComfyUI functions. Checking only the
+        # current head would let two modules re-wrap each other's wrapper on
+        # every run until unload_all_models exceeds the recursion limit.
+        if orig is None or _hook_installed(orig, "_snapref_moss_hooked"):
             continue
 
         def wrapped(*args, _orig=orig, _name=name, **kwargs):
