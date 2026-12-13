@@ -150,13 +150,27 @@ class _SpatialRuntime:
                 return tracked
         return original
 
-    def layer_hook(self, entries, weights, lengths, module, args, kwargs, output):
+    def layer_hook(self, entries, weights, lengths, ref_row_idx, has_ref_rows, module, args, kwargs, output):
         x = args[0] if args else kwargs["input"]
-        for slot, role, strength, source in entries:
+        for entry in entries:
+            slot, role, strength, source = entry[:4]
+            ref_rows_only = entry[4] if len(entry) > 4 else False
             if self.skip_text_hooks and role == "text":
                 continue
-            adapter = _device_adapter(source, strength, x.device, x.dtype, self.adapters)
-            output = _route_residual(x, output, adapter, role, slot, weights, lengths)
+            if ref_rows_only:
+                if not has_ref_rows:
+                    continue
+                adapter = _device_adapter(source, strength, x.device, x.dtype, self.adapters)
+                if ref_row_idx is None:
+                    output = _route_residual(x, output, adapter, role, slot, weights, lengths)
+                else:
+                    sub_x = x.index_select(0, ref_row_idx)
+                    sub_out = output.index_select(0, ref_row_idx)
+                    delta = _route_residual(sub_x, sub_out, adapter, role, slot, weights, lengths) - sub_out
+                    output = output.index_add(0, ref_row_idx, delta.to(output.dtype))
+            else:
+                adapter = _device_adapter(source, strength, x.device, x.dtype, self.adapters)
+                output = _route_residual(x, output, adapter, role, slot, weights, lengths)
         return output
 
 
@@ -165,8 +179,8 @@ def _prepare_sampling_wrapper(executor, model, noise_shape, conds, model_options
     if runtime.snapref is not None:
         dit = model.get_model_object("diffusion_model")
         dtype = model.model.get_dtype_inference()
-        target_entries = [(strength, source) for entries in runtime.patches.values()
-                          for _slot, _role, strength, source in entries]
+        target_entries = [(entry[2], entry[3]) for entries in runtime.patches.values()
+                          for entry in entries]
         ref_entries = runtime.snapref.adapter.ref_entries_for_modes(runtime.snapref.active_modes)
         memory = runtime.snapref.memory_required(dit, dtype) + _adapter_memory(target_entries + ref_entries, dtype)
         devices = dict.fromkeys(patcher.load_device for patcher in [model] + model.get_additional_models_with_key("multigpu"))
@@ -218,18 +232,39 @@ def _diffusion_wrapper(executor, *args, **kwargs):
         references = runtime.snapref.prepare(dit, x) if runtime.snapref is not None else {}
         style_references = (runtime.snapref.prepare_style(dit, x)
                             if runtime.snapref is not None and runtime.snapref.has_style else None)
+        if runtime.snapref is not None:
+            runtime.snapref.release_ref_adapters()
+        if runtime.snapref is not None and runtime.snapref.refs:
+            batch = x.shape[0] // len(flags)
+            reading_rows = [
+                chunk * batch + row
+                for chunk, flag in enumerate(flags)
+                if flag == 0 or runtime.snapref.fidelity < 1.0
+                for row in range(batch)
+            ]
+            if len(reading_rows) == x.shape[0]:
+                ref_row_idx, has_ref_rows = None, True
+            elif reading_rows:
+                ref_row_idx = torch.as_tensor(reading_rows, dtype=torch.long, device=x.device)
+                has_ref_rows = True
+            else:
+                ref_row_idx, has_ref_rows = None, False
+        else:
+            ref_row_idx, has_ref_rows = None, False
         for path, entries in runtime.patches.items():
             # Resolve against this execution's diffusion model (also supports
             # model clones); never retain a module or device copy in the node.
             module = dit.get_submodule(path)
             handles.append(module.register_forward_hook(
-                partial(runtime.layer_hook, entries, weights, lengths), with_kwargs=True,
+                partial(runtime.layer_hook, entries, weights, lengths, ref_row_idx, has_ref_rows),
+                with_kwargs=True,
             ))
         for index, block in enumerate(dit.blocks):
             attention = block.cross_attn
             attention_ops.append((attention, attention.attn_op))
             attention.attn_op = partial(_masked_attn_op, attn_bias=bias)
-            if references or style_references:
+            block_style_ref = style_references[index] if style_references is not None else None
+            if references or block_style_ref is not None:
                 attention = block.self_attn
                 attention_ops.append((attention, attention.attn_op))
                 attention.attn_op = partial(
@@ -237,7 +272,7 @@ def _diffusion_wrapper(executor, *args, **kwargs):
                     {slot: records[index] for slot, records in references.items()},
                     weights, flags, runtime.snapref.strength,
                     fidelity=runtime.snapref.fidelity,
-                    style_reference=style_references[index] if style_references is not None else None,
+                    style_reference=block_style_ref,
                     style_fidelity=runtime.snapref.style_fidelity,
                 )
         args = list(args)
@@ -335,7 +370,13 @@ def apply_spatial_loras(model, loras, masks, conditionings, background, *, face_
                 role = roles[dit.get_submodule(path)]
                 for slot in slots:
                     for scale, adapter, _model_scale, _offset, _function in entries:
-                        patches.setdefault(path, []).append((slot, role, scale, adapter))
+                        patches.setdefault(path, []).append((slot, role, scale, adapter, False))
+            for branch in snapref.target_branches():
+                for path, entries in branch["patches"].items():
+                    role = roles[dit.get_submodule(path)]
+                    for slot in list(snapref.refs):
+                        for scale, adapter, _model_scale, _offset, _function in entries:
+                            patches.setdefault(path, []).append((slot, role, scale, adapter, True))
         regions = [AnimaConditioningRegionChain(None, mask, cond, 1.0) for mask, cond in zip(masks, conditionings)]
         conditioning = AnimaRegionalConditioningPatch(
             regions, "uncovered_only", 1.0, float("inf"), 0.0, 1.0, 0.0, 0.0, 1, 1, background,

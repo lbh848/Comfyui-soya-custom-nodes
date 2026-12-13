@@ -1,7 +1,7 @@
 """SnapRef reference encoding for the existing spatial first sampler.
 
-Adapted from 0ppxnhximxr/snapref-v1a, revision b06b901f8b8130acb58b2c446b84970267cd0a8c.
-See third_party/SnapRef-LICENSE.md and SnapRef-NOTICE.txt.
+Adapted from 0ppxnhximxr/snapref-v3 (revision b956e7786a0fe55ce3f02178dcb75015c2369932)
+and ArcAnima/SnapRef. See third_party/SnapRef-LICENSE.md and SnapRef-NOTICE.txt.
 """
 
 import copy
@@ -41,17 +41,63 @@ def _device_adapter(source, scale, device, dtype, cache):
 
 
 BRANCH_PREFIX = "anima_ref_kv.branch."
-DEFAULT_STYLE_MODEL = "snapref_v2s_pre1.safetensors"
-FALLBACK_STYLE_MODEL = "snapref_v2s_pre1_fp8.safetensors"
+BRANCH_MODES = ("style", "duo", "char_duo")
+DUO_OF = {"cs": "duo", "char": "char_duo"}
+DUO_MODES = tuple(DUO_OF.values())
+DUO_MAX = 2
+# Upstream SnapRef Mix (mix_rules.STYLE_FROM): style is attended from 10/28 of depth onward
+# when combined with character references (block 10 of 28 on Anima 1.0, block 14 of 40 on 2.9B).
+STYLE_FROM = 10 / 28
+
+DEFAULT_SNAPREF_MODEL = "snapref_v3.safetensors"
+FALLBACK_SNAPREF_MODEL = "snapref_v3_fp8.safetensors"
+DEFAULT_STYLE_MODEL = DEFAULT_SNAPREF_MODEL
+FALLBACK_STYLE_MODEL = FALLBACK_SNAPREF_MODEL
+LEGACY_STYLE_MODELS = ("snapref_v2s_pre1.safetensors", "snapref_v2s_pre1_fp8.safetensors")
+LEGACY_CHAR_MODELS = ("snapref_v2a_pre2.safetensors", *LEGACY_STYLE_MODELS, "snapref_v1b.safetensors")
+_BUILTIN_SNAPREF_MODELS = frozenset(
+    name.casefold()
+    for name in (DEFAULT_SNAPREF_MODEL, FALLBACK_SNAPREF_MODEL, *LEGACY_CHAR_MODELS, "")
+)
 
 
-def resolve_snapref_model_path(resolve_lora_path, char_model="snapref_v2a_pre2.safetensors",
-                               style_model=DEFAULT_STYLE_MODEL, *, has_style=False):
+def duo_mode(mode, on=True):
+    """Map a character reference mode to its SnapRef v3 two-character branch mode."""
+    return DUO_OF.get(mode, mode) if on else mode
+
+
+def style_first_block(n_blocks):
+    """First transformer block that reads style references in combined char+style Mix mode."""
+    return min(max(math.floor(STYLE_FROM * n_blocks + 0.5), 0), max(0, n_blocks - 1))
+
+
+def resolve_snapref_model_path(resolve_lora_path, char_model=DEFAULT_SNAPREF_MODEL,
+                               style_model=DEFAULT_STYLE_MODEL, *, has_style=False, needs_duo=False):
+    requested_char = str(char_model or "").strip()
+    requested_style = str(style_model or "").strip()
+    if needs_duo:
+        candidates = []
+        if requested_char and requested_char.casefold() not in _BUILTIN_SNAPREF_MODELS:
+            candidates.append(requested_char)
+        candidates.extend((DEFAULT_SNAPREF_MODEL, FALLBACK_SNAPREF_MODEL))
+        for name in dict.fromkeys(candidates):
+            try:
+                return resolve_lora_path(name)
+            except FileNotFoundError:
+                continue
+        raise FileNotFoundError(
+            f"SnapRef v3 모델({DEFAULT_SNAPREF_MODEL})을 찾을 수 없습니다. "
+            "설정의 업데이트 → 개별적 업데이트 → 5. 누락 모델 다운로드로 설치하거나 models/loras 폴더에 추가하세요."
+        )
     if has_style:
-        candidates = [style_model or DEFAULT_STYLE_MODEL]
-        if candidates[0] == DEFAULT_STYLE_MODEL:
-            candidates.append(FALLBACK_STYLE_MODEL)
-        for name in candidates:
+        candidates = []
+        if requested_style and requested_style.casefold() not in _BUILTIN_SNAPREF_MODELS:
+            candidates.append(requested_style)
+        candidates.extend((DEFAULT_SNAPREF_MODEL, FALLBACK_SNAPREF_MODEL))
+        if requested_style and requested_style not in candidates:
+            candidates.append(requested_style)
+        candidates.extend(LEGACY_STYLE_MODELS)
+        for name in dict.fromkeys(candidates):
             try:
                 return resolve_lora_path(name)
             except FileNotFoundError:
@@ -60,15 +106,20 @@ def resolve_snapref_model_path(resolve_lora_path, char_model="snapref_v2a_pre2.s
             f"STYLE_REF 모델({DEFAULT_STYLE_MODEL})을 찾을 수 없습니다. "
             "설정의 업데이트 → 개별적 업데이트 → 5. 누락 모델 다운로드로 설치하거나 models/loras 폴더에 추가하세요."
         )
-    candidates = [char_model or "snapref_v2a_pre2.safetensors"]
-    if candidates[0] == "snapref_v2a_pre2.safetensors":
-        candidates.extend((DEFAULT_STYLE_MODEL, FALLBACK_STYLE_MODEL))
-    for name in candidates:
+    candidates = []
+    if requested_char and requested_char.casefold() not in _BUILTIN_SNAPREF_MODELS:
+        candidates.append(requested_char)
+    candidates.extend((DEFAULT_SNAPREF_MODEL, FALLBACK_SNAPREF_MODEL))
+    if requested_char and requested_char not in candidates:
+        candidates.append(requested_char)
+    candidates.extend(LEGACY_CHAR_MODELS)
+    ordered = list(dict.fromkeys(candidates))
+    for name in ordered:
         try:
             return resolve_lora_path(name)
         except FileNotFoundError:
             continue
-    return resolve_lora_path(candidates[0])
+    return resolve_lora_path(ordered[0])
 
 
 class _Adapter:
@@ -77,6 +128,8 @@ class _Adapter:
         with safe_open(path, "pt") as handle:
             metadata = handle.metadata() or {}
         self.meta = json.loads(metadata.get("snapref") or metadata.get("anima_ref_kv") or "{}")
+        if self.meta.get("format") and self.meta.get("format") != "anima_ref_kv/1":
+            raise ValueError(f"{path} is not an anima_ref_kv/1 adapter (got {self.meta.get('format')!r})")
         self.ref_t = int(self.meta.get("ref_t", 10))
         self.modes = list(self.meta.get("modes", ["cs"]))
         self.mode_embed = tensors.get("anima_ref_kv.mode_embed")
@@ -146,14 +199,31 @@ class _Adapter:
                 }
         return branches
 
+    @staticmethod
+    def row_mode(mode):
+        """Embedding row used when encoding a reference: char_duo shares the char row."""
+        return "char" if mode == "char_duo" else mode
+
     def branches_for(self, mode, stream=None):
+        lookup = "duo" if mode == "char_duo" else mode
         return [
             branch for branch in self.branches.values()
-            if mode in branch["modes"] and (stream is None or branch["stream"] == stream)
+            if lookup in branch["modes"] and (stream is None or branch["stream"] == stream)
         ]
 
     def check_mode(self, mode, label):
-        if mode != "style":
+        if mode not in BRANCH_MODES:
+            return
+        if mode in DUO_MODES:
+            row = self.row_mode(mode)
+            if ("duo" not in self.modes or row not in self.modes
+                    or self.mode_embed is None
+                    or self.mode_embed.shape[0] <= self.modes.index(row)
+                    or not self.branches_for(mode)):
+                raise ValueError(
+                    f"SnapRef 모델({label})은 2인 캐릭터 브랜치(duo)를 지원하지 않습니다. "
+                    f"{DEFAULT_SNAPREF_MODEL} 모델을 설치해 사용하세요."
+                )
             return
         if mode not in self.modes:
             raise ValueError(
@@ -192,6 +262,10 @@ class _Adapter:
             value = value.float() * tensors[key + "_scale"]
         return value.to(torch.bfloat16)
 
+    def release_ref_adapters(self):
+        """Drop GPU copies of ref-stream LoRAs once reference K/V encoding finishes."""
+        self.device_adapters.clear()
+
     def clear(self):
         self.cache.clear()
         self.style_cache.clear()
@@ -221,8 +295,9 @@ def _rope(pe, t, h, w):
 def _reference_attention(original, record, index, q, k, v, transformer_options=None, preferred_attention=None):
     if isinstance(q, AttentionTensorContainer):
         q, k, v = q.take(), k.take(), v.take()
-    record[index][0].copy_(k)
-    record[index][1].copy_(v)
+    if record[index] is not None:
+        record[index][0].copy_(k)
+        record[index][1].copy_(v)
     return original(q, k, v, transformer_options=transformer_options or {}, preferred_attention=preferred_attention)
 
 
@@ -243,6 +318,8 @@ def _encode_reference(adapter, dit, ref, context, target_hw, mode, record):
             for path, entries in branch["patches"].items():
                 handles.append(dit.get_submodule(path).register_forward_hook(partial(adapter.hook, entries)))
         for index, block in enumerate(dit.blocks):
+            if record[index] is None:
+                continue
             attention = block.self_attn
             attention_ops.append((attention, attention.attn_op))
             attention.attn_op = partial(_reference_attention, attention.attn_op, record, index)
@@ -254,8 +331,9 @@ def _encode_reference(adapter, dit, ref, context, target_hw, mode, record):
         rope = _rope(dit.pos_embedder, torch.full_like(hh, adapter.ref_t).flatten(), hh.flatten(), ww.flatten())
         t_emb, adaln = dit.t_embedder[1](dit.t_embedder[0](torch.zeros(ref.shape[0], 1, device=ref.device)).to(x_emb.dtype))
         t_emb = dit.t_embedding_norm(t_emb)
-        if adapter.mode_embed is not None and mode in adapter.modes:
-            t_emb = t_emb + adapter.mode_embed[adapter.modes.index(mode)].to(t_emb)[None, None, :]
+        row = adapter.row_mode(mode)
+        if adapter.mode_embed is not None and row in adapter.modes:
+            t_emb = t_emb + adapter.mode_embed[adapter.modes.index(row)].to(t_emb)[None, None, :]
         # Match Cosmos' forward path: FP16 attention/MLP computation needs an
         # FP32 residual stream to preserve the model's large activation values.
         x = x_emb.float() if x_emb.dtype == torch.float16 else x_emb
@@ -278,8 +356,47 @@ def _masked_reference_attention(original, references, weights, flags, strength, 
     overlap budget as character LoRAs. Fidelity scales negative CFG references;
     background queries keep their original attention unless style_reference is set.
     """
+    import math as _math
+
     if isinstance(q, AttentionTensorContainer):
         q, k, v = q.take(), k.take(), v.take()
+
+    def _lse_attn(qh, kh, vh):
+        if not (qh.is_cuda and qh.dtype in (torch.float16, torch.bfloat16)):
+            raise RuntimeError("no fused kernel")
+        try:
+            out, lse = torch.ops.aten._scaled_dot_product_flash_attention(qh, kh, vh, 0.0, False, False)[:2]
+        except (RuntimeError, AttributeError):
+            out, lse = torch.ops.aten._scaled_dot_product_efficient_attention(qh, kh, vh, None, True, 0.0, False)[:2]
+        return out.float(), lse.float()[..., :qh.shape[2], None]
+
+    def _lse_shared(qh, kr, vr):
+        n, hh, ss, dd = qh.shape
+        if n == 1:
+            return _lse_attn(qh, kr, vr)
+        o, l = _lse_attn(qh.transpose(0, 1).reshape(1, hh, n * ss, dd), kr, vr)
+        return o.reshape(hh, n, ss, dd).transpose(0, 1), l.reshape(hh, n, ss, 1).transpose(0, 1)
+
+    def _fused_biased_attn(query, kt, vt, ref_groups):
+        """Merge target K/V and biased reference K/V groups via fused LSE kernels without dense masks."""
+        n, ss = query.shape[:2]
+        qh = query.transpose(1, 2)
+        zero = [(rk, rv) for rk, rv, b in ref_groups if b == 0.0]
+        biased = [(rk, rv, b) for rk, rv, b in ref_groups if b != 0.0]
+        if zero:
+            k0 = torch.cat([rk.expand(n, -1, -1, -1).to(query.dtype) for rk, _ in zero] + [kt], dim=1)
+            v0 = torch.cat([rv.expand(n, -1, -1, -1).to(query.dtype) for _, rv in zero] + [vt], dim=1)
+        else:
+            k0, v0 = kt, vt
+        out, total = _lse_attn(qh, k0.transpose(1, 2), v0.transpose(1, 2))
+        for rk, rv, b in biased:
+            o, l = _lse_shared(qh, rk.to(query.dtype).transpose(1, 2), rv.to(query.dtype).transpose(1, 2))
+            l = l + b
+            new = torch.logaddexp(total, l)
+            out = out * torch.exp(total - new) + o * torch.exp(l - new)
+            total = new
+        return out.to(query.dtype).transpose(1, 2).reshape(n, ss, -1)
+
     options = transformer_options or {}
     original_out = original(q, k, v, transformer_options=options, preferred_attention=preferred_attention)
     result = original_out.clone()
@@ -290,53 +407,104 @@ def _masked_reference_attention(original, references, weights, flags, strength, 
         use_char = bool(references) and (flag == 0 or fidelity < 1.0)
         if not use_style and not use_char:
             continue
+        style_groups = None
         if use_style:
-            style_k, style_v, style_biases = style_reference
-            chunk_style_bias = style_biases + (math.log(max(1.0 - style_fidelity, 1e-6)) if flag != 0 else 0.0)
-            sk = style_k.expand(batch, -1, -1, -1)
-            sv = style_v.expand(batch, -1, -1, -1)
-            style_keys = torch.cat((sk, k[sl]), dim=1)
-            style_values = torch.cat((sv, v[sl]), dim=1)
+            if len(style_reference) == 4:
+                style_k, style_v, style_biases, style_spans = style_reference
+            else:
+                style_k, style_v, style_biases = style_reference
+                style_spans = None
+            style_extra = _math.log(max(1.0 - style_fidelity, 1e-6)) if flag != 0 else 0.0
+            chunk_style_bias = style_biases + style_extra
+            if style_spans is not None:
+                style_groups = [
+                    (style_k[:, start:end], style_v[:, start:end], base_bias + style_extra)
+                    for start, end, base_bias in style_spans
+                ]
             if bool((chunk_style_bias == 0).all()):
+                sk = style_k.expand(batch, -1, -1, -1)
+                sv = style_v.expand(batch, -1, -1, -1)
+                style_keys = torch.cat((sk, k[sl]), dim=1)
+                style_values = torch.cat((sv, v[sl]), dim=1)
                 base_out = original(q[sl], style_keys, style_values, transformer_options=options, preferred_attention=preferred_attention)
             else:
-                style_bias = torch.zeros(1, 1, 1, style_keys.shape[1], device=q.device, dtype=q.dtype)
-                style_bias[..., :style_k.shape[1]] = chunk_style_bias
-                base_out = _masked_attn_op(q[sl], style_keys, style_values, options, style_bias)
+                base_out = None
+                if style_groups is not None and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
+                    try:
+                        base_out = _fused_biased_attn(q[sl], k[sl], v[sl], style_groups)
+                    except RuntimeError:
+                        base_out = None
+                if base_out is None:
+                    sk = style_k.expand(batch, -1, -1, -1)
+                    sv = style_v.expand(batch, -1, -1, -1)
+                    style_keys = torch.cat((sk, k[sl]), dim=1)
+                    style_values = torch.cat((sv, v[sl]), dim=1)
+                    style_bias = torch.zeros(1, 1, 1, style_keys.shape[1], device=q.device, dtype=q.dtype)
+                    style_bias[..., :style_k.shape[1]] = chunk_style_bias
+                    base_out = _masked_attn_op(q[sl], style_keys, style_values, options, style_bias)
             result[sl] = base_out
         else:
             base_out = original_out[sl]
         if not use_char:
             continue
-        reference_bias = strength + (math.log(max(1.0 - fidelity, 1e-6)) if flag != 0 else 0.0)
+        reference_bias = strength + (_math.log(max(1.0 - fidelity, 1e-6)) if flag != 0 else 0.0)
         for slot, (ref_k, ref_v) in references.items():
             indices = torch.nonzero(weights[slot] > 0, as_tuple=False).flatten()
             if indices.numel() == 0:
                 continue
             query = q[sl].index_select(1, indices)
-            rk = ref_k.expand(batch, -1, -1, -1)
-            rv = ref_v.expand(batch, -1, -1, -1)
             if use_style:
-                keys = torch.cat((sk, rk, k[sl]), dim=1)
-                values = torch.cat((sv, rv, v[sl]), dim=1)
-                bias = torch.zeros(1, 1, 1, keys.shape[1], device=q.device, dtype=q.dtype)
-                style_len = style_k.shape[1]
-                ref_len = ref_k.shape[1]
-                bias[..., :style_len] = chunk_style_bias
-                bias[..., style_len:style_len + ref_len] = reference_bias
-                if bool((bias == 0).all()):
+                all_zero = bool((chunk_style_bias == 0).all()) and reference_bias == 0
+                if all_zero:
+                    sk = style_k.expand(batch, -1, -1, -1)
+                    sv = style_v.expand(batch, -1, -1, -1)
+                    rk = ref_k.expand(batch, -1, -1, -1)
+                    rv = ref_v.expand(batch, -1, -1, -1)
+                    keys = torch.cat((sk, rk, k[sl]), dim=1)
+                    values = torch.cat((sv, rv, v[sl]), dim=1)
                     attended = original(query, keys, values, transformer_options=options, preferred_attention=preferred_attention)
                 else:
-                    attended = _masked_attn_op(query, keys, values, options, bias)
+                    attended = None
+                    if style_groups is not None and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
+                        try:
+                            attended = _fused_biased_attn(query, k[sl], v[sl], [*style_groups, (ref_k, ref_v, reference_bias)])
+                        except RuntimeError:
+                            attended = None
+                    if attended is None:
+                        sk = style_k.expand(batch, -1, -1, -1)
+                        sv = style_v.expand(batch, -1, -1, -1)
+                        rk = ref_k.expand(batch, -1, -1, -1)
+                        rv = ref_v.expand(batch, -1, -1, -1)
+                        keys = torch.cat((sk, rk, k[sl]), dim=1)
+                        values = torch.cat((sv, rv, v[sl]), dim=1)
+                        bias = torch.zeros(1, 1, 1, keys.shape[1], device=q.device, dtype=q.dtype)
+                        style_len = style_k.shape[1]
+                        ref_len = ref_k.shape[1]
+                        bias[..., :style_len] = chunk_style_bias
+                        bias[..., style_len:style_len + ref_len] = reference_bias
+                        attended = _masked_attn_op(query, keys, values, options, bias)
             else:
-                keys = torch.cat((rk, k[sl]), dim=1)
-                values = torch.cat((rv, v[sl]), dim=1)
                 if reference_bias == 0:
+                    rk = ref_k.expand(batch, -1, -1, -1)
+                    rv = ref_v.expand(batch, -1, -1, -1)
+                    keys = torch.cat((rk, k[sl]), dim=1)
+                    values = torch.cat((rv, v[sl]), dim=1)
                     attended = original(query, keys, values, transformer_options=options, preferred_attention=preferred_attention)
                 else:
-                    bias = torch.zeros(1, 1, 1, keys.shape[1], device=q.device, dtype=q.dtype)
-                    bias[..., :ref_k.shape[1]] = reference_bias
-                    attended = _masked_attn_op(query, keys, values, options, bias)
+                    attended = None
+                    if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
+                        try:
+                            attended = _fused_biased_attn(query, k[sl], v[sl], [(ref_k, ref_v, reference_bias)])
+                        except RuntimeError:
+                            attended = None
+                    if attended is None:
+                        rk = ref_k.expand(batch, -1, -1, -1)
+                        rv = ref_v.expand(batch, -1, -1, -1)
+                        keys = torch.cat((rk, k[sl]), dim=1)
+                        values = torch.cat((rv, v[sl]), dim=1)
+                        bias = torch.zeros(1, 1, 1, keys.shape[1], device=q.device, dtype=q.dtype)
+                        bias[..., :ref_k.shape[1]] = reference_bias
+                        attended = _masked_attn_op(query, keys, values, options, bias)
             delta = attended - base_out.index_select(1, indices)
             result[sl].index_add_(1, indices, delta * weights[slot, indices].reshape(1, -1, 1))
     return result
@@ -346,9 +514,11 @@ class SnapRef:
     """Per-execution state attached to the existing spatial ModelPatcher."""
 
     def __init__(self, model, clip, vae, images, path, mode="char", megapixels=1.0, strength=1.0, fidelity=1.0, *,
-                 style_images=None, style_megapixels=1.0, style_strength=1.0, style_fidelity=1.0):
+                 style_images=None, style_megapixels=1.0, style_strength=1.0, style_fidelity=1.0,
+                 two_characters=False):
         self.adapter = _Adapter(path, model)
-        self.mode = mode
+        self.two_characters = bool(two_characters)
+        self.mode = duo_mode(mode, self.two_characters) if images and strength > 0 else mode
         self.strength = math.log(strength) if strength > 0 else 0.0
         self.fidelity = fidelity
         self.style_strength = float(style_strength)
@@ -358,13 +528,24 @@ class SnapRef:
         self.buffers = {}
         self.style_buffers = {}
         if images and strength > 0:
+            if self.mode in DUO_MODES:
+                self.adapter.check_mode(self.mode, path)
+                total_refs = sum(
+                    len(slot_images) if isinstance(slot_images, list) else 1
+                    for slot_images in images.values()
+                )
+                if total_refs > DUO_MAX:
+                    raise ValueError(
+                        f"SnapRef two_characters 모드는 캐릭터당 1장씩 최대 {DUO_MAX}장만 지원합니다 ({total_refs}장 전달됨)."
+                    )
             for slot, slot_images in images.items():
                 self.refs[slot] = []
                 for index, image in enumerate(slot_images if isinstance(slot_images, list) else [slot_images]):
                     latent, width, height = self._encode_image_latent(model, vae, image, megapixels)
                     self.refs[slot].append(latent)
-                    print(f"[SnapRef] Reference region={slot}, image={index + 1}, size={width}x{height}, mode={mode}")
-            print(f"[SnapRef] Strength={strength}, Fidelity={fidelity}")
+                    print(f"[SnapRef] Reference region={slot}, image={index + 1}, size={width}x{height}, mode={self.mode}")
+            print(f"[SnapRef] Strength={strength}, Fidelity={fidelity}"
+                  + (", two_characters=True" if self.mode in DUO_MODES else ""))
         if style_images and style_strength > 0:
             self.adapter.check_mode("style", path)
             for index, entry in enumerate(style_images):
@@ -407,6 +588,21 @@ class SnapRef:
             modes.append("style")
         return tuple(modes)
 
+    def target_branches(self):
+        """Target-stream branches (e.g. v3 duo_tgt) active on reference-reading rows."""
+        if not self.refs:
+            return []
+        return self.adapter.branches_for(self.mode, stream="tgt")
+
+    def style_start_block(self, dit):
+        """Skip early style blocks (10/28 depth) in combined char+style Mix mode; keep 0 in style-only mode."""
+        if not self.style_refs or not self.refs:
+            return 0
+        return style_first_block(len(dit.blocks))
+
+    def release_ref_adapters(self):
+        self.adapter.release_ref_adapters()
+
     def clear(self):
         self.adapter.clear()
         self.buffers.clear()
@@ -426,8 +622,13 @@ class SnapRef:
         return [self._latent_tokens(dit, ref) for ref, _weight in self.style_refs]
 
     def memory_required(self, dit, dtype):
-        tokens = sum(sum(counts) for counts in self.token_counts(dit).values()) + sum(self.style_token_counts(dit))
-        return tokens * dit.model_channels * 2 * len(dit.blocks) * comfy.model_management.dtype_size(dtype)
+        elem = comfy.model_management.dtype_size(dtype)
+        char_tokens = sum(sum(counts) for counts in self.token_counts(dit).values())
+        char_bytes = char_tokens * dit.model_channels * 2 * len(dit.blocks) * elem
+        style_tokens = sum(self.style_token_counts(dit))
+        style_blocks = max(0, len(dit.blocks) - self.style_start_block(dit)) if style_tokens else 0
+        style_bytes = style_tokens * dit.model_channels * 2 * style_blocks * elem
+        return char_bytes + style_bytes
 
     def allocate(self, dit, device, dtype):
         # Allocate persistent K/V before loading the diffusion model, so both
@@ -440,10 +641,14 @@ class SnapRef:
         }
         style_counts = self.style_token_counts(dit)
         if style_counts:
+            start_block = self.style_start_block(dit)
             self.style_buffers[device, dtype] = [
-                tuple(torch.empty((1, sum(style_counts), dit.num_heads, dit.model_channels // dit.num_heads),
-                                  device=device, dtype=dtype) for _ in range(2))
-                for _ in dit.blocks
+                None if index < start_block else tuple(
+                    torch.empty((1, sum(style_counts), dit.num_heads, dit.model_channels // dit.num_heads),
+                                device=device, dtype=dtype)
+                    for _ in range(2)
+                )
+                for index in range(len(dit.blocks))
             ]
         for scale, source in self.adapter.ref_entries_for_modes(self.active_modes):
             _device_adapter(source, scale, device, dtype, self.adapter.device_adapters)
@@ -479,7 +684,7 @@ class SnapRef:
                 print(f"[SnapRef] Reference encoding failed: regions={list(self.refs)}, error={exc}")
                 traceback.print_exc()
                 raise
-            print(f"[SnapRef] Cached reference K/V: regions={list(self.refs)}, blocks={len(dit.blocks)}")
+            print(f"[SnapRef] Cached reference K/V: regions={list(self.refs)}, blocks={len(dit.blocks)}, mode={self.mode}")
         return self.adapter.cache[key]
 
     def prepare_style(self, dit, x):
@@ -489,21 +694,31 @@ class SnapRef:
         if key not in self.adapter.style_cache:
             self.adapter.style_cache.clear()
             context = self._prepare_context(dit, x)
+            start_block = self.style_start_block(dit)
             try:
                 records = self.style_buffers[x.device, x.dtype]
                 counts = self.style_token_counts(dit)
                 biases = torch.empty((1, 1, 1, sum(counts)), device=x.device, dtype=x.dtype)
+                spans = []
                 offset = 0
                 for (ref, weight), count in zip(self.style_refs, counts):
-                    record = [tuple(value[:, offset:offset + count] for value in block) for block in records]
+                    record = [
+                        None if block is None else tuple(value[:, offset:offset + count] for value in block)
+                        for block in records
+                    ]
                     _encode_reference(self.adapter, dit, ref.to(x.device, x.dtype), context, x.shape[-2:], "style", record)
-                    biases[..., offset:offset + count] = math.log(max(self.style_strength * weight, 1e-6))
+                    base_bias = math.log(max(self.style_strength * weight, 1e-6))
+                    biases[..., offset:offset + count] = base_bias
+                    spans.append((offset, offset + count, base_bias))
                     offset += count
-                self.adapter.style_cache[key] = [(k_b, v_b, biases) for k_b, v_b in records]
+                self.adapter.style_cache[key] = [
+                    None if block is None else (block[0], block[1], biases, spans)
+                    for block in records
+                ]
             except Exception as exc:
                 self.adapter.clear()
                 print(f"[SnapRef] Style reference encoding failed: count={len(self.style_refs)}, error={exc}")
                 traceback.print_exc()
                 raise
-            print(f"[SnapRef] Cached style reference K/V: images={len(self.style_refs)}, blocks={len(dit.blocks)}")
+            print(f"[SnapRef] Cached style reference K/V: images={len(self.style_refs)}, blocks={len(dit.blocks)}, from_block={start_block}")
         return self.adapter.style_cache[key]

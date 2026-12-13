@@ -1095,12 +1095,18 @@ def register_illustration_v2(class_mappings, display_mappings):
                 if spec["base"] == "SoyaFirstSampler_mdsoya":
                     multi = fields.get("MULTI_CHAR", {})
                     masks = regional_masks(payload)
-                    refs = fields.get("SNAPREF", {}).get("references", [])
+                    snapref_cfg = fields.get("SNAPREF", {})
+                    refs = snapref_cfg.get("references", [])
                     names = multi.get("char_name_list", []) if multi.get("enable") else list(dict.fromkeys(item["CHAR"] for item in refs))
-                    if not multi.get("enable") and len(names) > 1:
-                        raise ValueError("Multiple SnapRef references require regional RGB masks")
                     by_name = stage_reference_images(payload, "first")
-                    images = {index + 1: by_name[name] for index, name in enumerate(names) if name in by_name}
+                    if not multi.get("enable") and len(names) > 1:
+                        if bool(snapref_cfg.get("two_characters", False)) and len(names) <= 2:
+                            combined = [by_name[name][0] for name in names if name in by_name and by_name[name]]
+                            images = {1: combined} if combined else {}
+                        else:
+                            raise ValueError("Multiple SnapRef references require regional RGB masks")
+                    else:
+                        images = {index + 1: by_name[name] for index, name in enumerate(names) if name in by_name}
                     kwargs.update(
                         _embedded_region_masks=masks,
                         _embedded_reference_images=images,

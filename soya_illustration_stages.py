@@ -6,37 +6,32 @@ import torch.nn.functional as F
 import comfy.utils
 
 from .soya_first_sampler_v2_core import _parse_multi_char, _parse_lora_entries, _resolve_lora_path
-from .soya_snapref import SnapRef
+from .soya_snapref import (
+    DEFAULT_SNAPREF_MODEL,
+    DEFAULT_STYLE_MODEL,
+    SnapRef,
+    resolve_snapref_model_path,
+)
 from .soya_spatial_lora import apply_spatial_loras
 from .soya_character_lora import load_character_lora_file
 
 
-def _resolve_snapref_path(char_model, style_model, has_style):
-    if has_style:
-        candidates = [style_model or "snapref_v2s_pre1.safetensors"]
-        if candidates[0] == "snapref_v2s_pre1.safetensors":
-            candidates.append("snapref_v2s_pre1_fp8.safetensors")
-        for name in candidates:
-            try:
-                return _resolve_lora_path(name)
-            except FileNotFoundError:
-                continue
-        raise FileNotFoundError(
-            "STYLE_REF 모델(snapref_v2s_pre1.safetensors)을 찾을 수 없습니다. "
-            "설정의 업데이트 → 개별적 업데이트 → 5. 누락 모델 다운로드로 설치하거나 models/loras 폴더에 추가하세요."
+def _resolve_snapref_path(char_model, style_model, has_style, needs_duo=False):
+    resolver = globals().get("resolve_snapref_model_path")
+    if resolver is not None:
+        return resolver(
+            _resolve_lora_path,
+            char_model,
+            style_model,
+            has_style=has_style,
+            needs_duo=needs_duo,
         )
-    candidates = [char_model or "snapref_v2a_pre2.safetensors"]
-    if candidates[0] == "snapref_v2a_pre2.safetensors":
-        candidates.extend(("snapref_v2s_pre1.safetensors", "snapref_v2s_pre1_fp8.safetensors"))
-    for name in candidates:
-        try:
-            return _resolve_lora_path(name)
-        except FileNotFoundError:
-            continue
-    return _resolve_lora_path(candidates[0])
+    return _resolve_lora_path(
+        (style_model if has_style else char_model) or "snapref_v3.safetensors"
+    )
 
 
-def _snapref(model, clip, vae, images, settings, style_images=None, style_settings=None):
+def _snapref(model, clip, vae, images, settings, style_images=None, style_settings=None, *, allow_two_characters=False):
     settings = settings or {}
     style_settings = style_settings or {}
     strength = float(settings.get("strength", 1.0 if settings.get("strength_scale") == "linear" else 0.0))
@@ -47,12 +42,21 @@ def _snapref(model, clip, vae, images, settings, style_images=None, style_settin
     style_active = bool(style_images) and bool(style_settings.get("enabled", True)) and style_strength > 0
     if not char_active and not style_active:
         return None
+    two_characters = bool(allow_two_characters) and char_active and bool(settings.get("two_characters", False))
+    default_model = globals().get("DEFAULT_SNAPREF_MODEL", "snapref_v3.safetensors")
+    default_style_model = globals().get("DEFAULT_STYLE_MODEL", default_model)
     path = _resolve_snapref_path(
-        settings.get("model", "snapref_v2a_pre2.safetensors"),
-        style_settings.get("model", "snapref_v2s_pre1.safetensors"),
+        settings.get("model", default_model),
+        style_settings.get("model", default_style_model),
         style_active,
+        needs_duo=two_characters,
     )
     if not style_active:
+        if two_characters:
+            return SnapRef(model, clip, vae, images, path,
+                           settings.get("mode", "char"), float(settings.get("megapixels", 1.0)),
+                           strength, float(settings.get("fidelity", 1.0)),
+                           two_characters=True)
         return SnapRef(model, clip, vae, images, path,
                        settings.get("mode", "char"), float(settings.get("megapixels", 1.0)),
                        strength, float(settings.get("fidelity", 1.0)))
@@ -64,6 +68,7 @@ def _snapref(model, clip, vae, images, settings, style_images=None, style_settin
         style_megapixels=float(style_settings.get("megapixels", 1.0)),
         style_strength=style_strength,
         style_fidelity=float(style_settings.get("fidelity", 1.0)),
+        two_characters=two_characters,
     )
 
 
@@ -77,8 +82,13 @@ def prepare_hires_model(model, clip, vae, positive, image, *, multi, masks,
         raise ValueError("ANIMA HF regional LoRA/reference processing requires CLIP")
     if not multi["enable"]:
         # The first sampler already applied the solo character's global LoRA.
-        char_images = {1: next(iter(images.values()))} if images else {}
-        reference = _snapref(model, clip, vae, char_images, settings, style_images, style_settings)
+        if bool((settings or {}).get("two_characters", False)) and images and len(images) > 1:
+            combined = [imgs[0] for imgs in list(images.values())[:2] if imgs]
+            char_images = {1: combined} if combined else {}
+        else:
+            char_images = {1: next(iter(images.values()))} if images else {}
+        reference = _snapref(model, clip, vae, char_images, settings, style_images, style_settings,
+                             allow_two_characters=True)
         if reference is None:
             return model
         return apply_spatial_loras(model, [], [torch.ones(1, *image.shape[1:3])],

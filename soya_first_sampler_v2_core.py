@@ -403,7 +403,7 @@ class SoyaFirstSampler_mdsoya:
                 "vae": ("VAE",),
                 "FACE_ID_DIR": ("STRING", {"default": "", "forceInput": True}),
                 "snapref_enabled": ("BOOLEAN", {"default": False, "tooltip": "캐릭터 대표 이미지를 각 마스크의 참조로 사용합니다."}),
-                "snapref_model": ("STRING", {"default": "snapref_v2a_pre2.safetensors"}),
+                "snapref_model": ("STRING", {"default": "snapref_v3.safetensors"}),
                 "snapref_mode": (["char", "cs"], {"default": "char", "tooltip": "char: 캐릭터 외형 · cs: 외형과 화풍"}),
                 "snapref_megapixels": ("FLOAT", {"default": 1.0, "min": 0.25, "max": 2.0, "step": 0.25}),
                 "snapref_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "0 = off, 1 = trained strength, 2 = twice the reference attention weight."}),
@@ -743,7 +743,7 @@ class SoyaFirstSampler_mdsoya:
         vae=None,
         FACE_ID_DIR="",
         snapref_enabled=False,
-        snapref_model="snapref_v2a_pre2.safetensors",
+        snapref_model="snapref_v3.safetensors",
         snapref_mode="char",
         snapref_megapixels=1.0,
         snapref_strength=1.0,
@@ -757,6 +757,7 @@ class SoyaFirstSampler_mdsoya:
         _nag_config=None,
     ):
         try:
+            snapref_two_characters = False
             if str(SNAPREF or "").strip():
                 reference_settings = json.loads(SNAPREF)
                 snapref_enabled = reference_settings.get("enabled", snapref_enabled)
@@ -767,6 +768,7 @@ class SoyaFirstSampler_mdsoya:
                 snapref_model = reference_settings.get("model", snapref_model)
                 snapref_mode = reference_settings.get("mode", snapref_mode)
                 snapref_megapixels = float(reference_settings.get("megapixels", snapref_megapixels))
+                snapref_two_characters = bool(reference_settings.get("two_characters", snapref_two_characters))
                 FACE_ID_DIR = reference_settings.get("dir", FACE_ID_DIR)
             payload = _parse_multi_char(multi_char)
             snapref = None
@@ -811,14 +813,16 @@ class SoyaFirstSampler_mdsoya:
                         images[index + 1] = SoyaRefImageLoader_mdsoya().doit(filename, 1024, 1024)[0]
                         print(f"[SnapRef] Bound char={name!r} to RGB region={index + 1}, image={filename!r}")
             if images or style_active:
-                from .soya_snapref import SnapRef, resolve_snapref_model_path
+                from .soya_snapref import DEFAULT_STYLE_MODEL, SnapRef, resolve_snapref_model_path
                 if vae is None:
                     raise ValueError("SnapRef 참조 이미지 인코딩에 VAE 연결이 필요합니다")
+                two_characters = bool(snapref_two_characters) and not payload["enable"] and bool(images)
                 model_path = resolve_snapref_model_path(
                     _resolve_lora_path,
                     snapref_model,
-                    style_settings.get("model", "snapref_v2s_pre1.safetensors"),
+                    style_settings.get("model", DEFAULT_STYLE_MODEL),
                     has_style=style_active,
+                    needs_duo=two_characters,
                 )
                 if style_active:
                     snapref = SnapRef(
@@ -829,10 +833,12 @@ class SoyaFirstSampler_mdsoya:
                         style_megapixels=float(style_settings.get("megapixels", 1.0)),
                         style_strength=style_strength,
                         style_fidelity=float(style_settings.get("fidelity", 1.0)),
+                        two_characters=two_characters,
                     )
                 else:
                     snapref = SnapRef(model, clip, vae, images, model_path,
-                                      snapref_mode, snapref_megapixels, snapref_strength, snapref_fidelity)
+                                      snapref_mode, snapref_megapixels, snapref_strength, snapref_fidelity,
+                                      two_characters=two_characters)
             elif snapref_enabled and snapref_strength > 0:
                 print("[SnapRef] No representative images available; keeping existing sampler behavior")
             if not payload["enable"]:
