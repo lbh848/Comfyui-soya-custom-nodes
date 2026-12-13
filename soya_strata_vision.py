@@ -86,6 +86,7 @@ class SoyaStrataVision_mdsoya:
                 "port": ("INT", {"default": DEFAULT_PORT, "min": 1024, "max": 65535}),
             },
             "optional": {
+                "reasoning_effort": (["off", "low", "high", "xhigh"], {"default": "off"}),
                 "thinking_mode": (["off", "on"], {"default": "off"}),
                 "reasoning_budget": (["1024", "2048", "4096"], {"default": "2048"}),
                 "preload_only": ("BOOLEAN", {"default": False}),
@@ -115,6 +116,7 @@ class SoyaStrataVision_mdsoya:
         unique_id=None,
         dynprompt=None,
         extra_pnginfo=None,
+        reasoning_effort=None,
         thinking_mode="off",
         reasoning_budget="2048",
         preload_only=False,
@@ -124,10 +126,13 @@ class SoyaStrataVision_mdsoya:
         shard2_filename=DEFAULT_SHARD2_FILENAME,
         mmproj_filename=DEFAULT_MMPROJ_FILENAME,
     ):
-        del dynprompt, vram_headroom_mib
-        if str(reasoning_budget) not in ("1024", "2048", "4096"):
-            raise ValueError("Reasoning budget must be 1024, 2048, or 4096 tokens")
-        mode = "on" if str(thinking_mode) == "on" else "off"
+        del dynprompt, vram_headroom_mib, reasoning_budget
+        if reasoning_effort is not None and str(reasoning_effort).strip():
+            effort = str(reasoning_effort).strip().lower()
+            if effort not in ("off", "low", "high", "xhigh"):
+                raise ValueError("Qwen4 reasoning effort must be off, low, high, or xhigh")
+        else:
+            effort = "high" if str(thinking_mode) == "on" else "off"
         images, prompt, history_ranges = ([], "", []) if preload_only else decode_local_llm_request(prompt_json)
         del prompt_json
 
@@ -170,8 +175,8 @@ class SoyaStrataVision_mdsoya:
         available_output = context_limit - int(context_budget["input_tokens"]) - _CTX_SLACK
         effective_max_tokens = max(1, min(requested_max_tokens, available_output))
 
-        # Follow Qwen4 recommended sampling per thinking mode.
-        if mode == "on":
+        # Follow Qwen4 recommended sampling per reasoning effort.
+        if effort != "off":
             eff_temp, top_p, top_k, presence_penalty = 1.0, 0.95, 20, 0.0
         else:
             eff_temp, top_p, top_k, presence_penalty = float(temperature), 0.80, 20, 1.5
@@ -187,8 +192,7 @@ class SoyaStrataVision_mdsoya:
             top_k=top_k,
             presence_penalty=presence_penalty,
             seed=int(seed),
-            thinking_mode=mode,
-            reasoning_budget=int(reasoning_budget),
+            reasoning_effort=effort,
             node_id=str(unique_id or "4"),
             extra_pnginfo=extra_pnginfo,
         )

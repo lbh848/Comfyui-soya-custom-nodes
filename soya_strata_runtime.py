@@ -932,9 +932,8 @@ class StrataRuntimeManager:
         top_k: int,
         presence_penalty: float,
         seed: int,
-        thinking_mode: str,
-        reasoning_budget: int,
-        node_id: str,
+        reasoning_effort: str = "off",
+        node_id: str = "4",
         extra_pnginfo: Any = None,
         request_timeout: float = 600.0,
     ) -> tuple[str, str, dict[str, Any], str]:
@@ -952,6 +951,10 @@ class StrataRuntimeManager:
             else:
                 content = prompt
 
+            effort = str(reasoning_effort or "off").strip().lower()
+            if effort not in ("off", "low", "high", "xhigh"):
+                effort = "off"
+
             payload: dict[str, Any] = {
                 "model": model_id,
                 "messages": [{"role": "user", "content": content}],
@@ -963,10 +966,8 @@ class StrataRuntimeManager:
                 "seed": int(seed),
                 "stream": True,
                 "stream_options": {"include_usage": True},
-                "reasoning_effort": "high" if thinking_mode == "on" else "off",
+                "reasoning_effort": effort,
             }
-            if thinking_mode == "on" and reasoning_budget > 0:
-                payload["reasoning_budget_tokens"] = int(reasoning_budget)
 
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             request = urllib.request.Request(
