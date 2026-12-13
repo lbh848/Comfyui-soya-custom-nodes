@@ -734,7 +734,7 @@ class SoyaMossPromptEncodeV2_mdsoya:
     def encode(self, clip, prompt_json):
         from .soya_moss_attention_routing import resolve_character_routing
         from .soya_moss_balloon_scout import (
-            build_scout_layout,
+            build_scout_layout_with_maps,
             encode_moss_layout_conditioning,
             should_run_balloon_scout,
         )
@@ -743,7 +743,7 @@ class SoyaMossPromptEncodeV2_mdsoya:
         layout = read_field(payload, "moss", {})
         routing = resolve_character_routing(payload)
         if isinstance(layout, dict) and should_run_balloon_scout(payload):
-            scout_layout, orig_char_item_indices = build_scout_layout(layout)
+            scout_layout, orig_char_item_indices, orig_object_item_indices = build_scout_layout_with_maps(layout)
             scout_ctx = {
                 "clip": clip,
                 "layout": layout,
@@ -756,6 +756,7 @@ class SoyaMossPromptEncodeV2_mdsoya:
                 routing=routing,
                 sequential_offload=sequential_offload,
                 orig_char_item_indices=orig_char_item_indices,
+                orig_object_item_indices=orig_object_item_indices,
                 scout_context=scout_ctx,
                 capture_prefix_for_layout=layout,
             )
@@ -1327,6 +1328,7 @@ def register_illustration_v2(class_mappings, display_mappings):
                         from .soya_moss_attention_routing import (
                             MOSS_ATTN_MASKS_ATTACHMENT,
                             MOSS_CHAR_TOKENS_META_KEY,
+                            MOSS_OBJECT_TOKENS_META_KEY,
                             MOSS_TEXT_TOKENS_META_KEY,
                             model_needs_moss_attention_routing,
                             patch_moss_attention_router,
@@ -1340,6 +1342,7 @@ def register_illustration_v2(class_mappings, display_mappings):
                         )
                         positive = kwargs.get("positive")
                         token_info = None
+                        object_token_info = None
                         text_token_info = None
                         scout_ctx = None
                         if (
@@ -1350,6 +1353,7 @@ def register_illustration_v2(class_mappings, display_mappings):
                             and isinstance(positive[0][1], dict)
                         ):
                             token_info = positive[0][1].get(MOSS_CHAR_TOKENS_META_KEY)
+                            object_token_info = positive[0][1].get(MOSS_OBJECT_TOKENS_META_KEY)
                             text_token_info = positive[0][1].get(MOSS_TEXT_TOKENS_META_KEY)
                             scout_ctx = positive[0][1].get(MOSS_SCOUT_CONTEXT_KEY)
 
@@ -1371,6 +1375,7 @@ def register_illustration_v2(class_mappings, display_mappings):
                                     and isinstance(positive[0][1], dict)
                                 ):
                                     token_info = positive[0][1].get(MOSS_CHAR_TOKENS_META_KEY)
+                                    object_token_info = positive[0][1].get(MOSS_OBJECT_TOKENS_META_KEY)
                                     text_token_info = positive[0][1].get(MOSS_TEXT_TOKENS_META_KEY)
                                     scout_ctx = None
 
@@ -1380,21 +1385,35 @@ def register_illustration_v2(class_mappings, display_mappings):
                                 pass2_layout = scout_ctx["layout"]
                                 orig_source_indices = None
                                 try:
-                                    scout_data = run_attention_scout(
-                                        model=raw_input_model if raw_input_model is not None else kwargs["model"],
-                                        scout_positive=positive,
-                                        negative=kwargs["negative"],
-                                        latent_image=kwargs["latent_image"],
-                                        seed=int(kwargs.get("seed", 0)),
-                                        steps=int(kwargs.get("steps") or 5),
-                                        scheduler=str(kwargs.get("scheduler") or "simple"),
-                                        scout_token_info=token_info,
-                                        sequential_offload=sequential_offload,
-                                        auto_guard=is_moss_phase_node,
-                                    )
+                                    scout_data = {}
+                                    if token_info is not None or object_token_info is not None:
+                                        scout_data = run_attention_scout(
+                                            model=raw_input_model if raw_input_model is not None else kwargs["model"],
+                                            scout_positive=positive,
+                                            negative=kwargs["negative"],
+                                            latent_image=kwargs["latent_image"],
+                                            seed=int(kwargs.get("seed", 0)),
+                                            steps=int(kwargs.get("steps") or 5),
+                                            scheduler=str(kwargs.get("scheduler") or "simple"),
+                                            scout_token_info=token_info,
+                                            scout_object_token_info=object_token_info,
+                                            sequential_offload=sequential_offload,
+                                            auto_guard=is_moss_phase_node,
+                                        )
                                     scout_weights = scout_data.get("weights_chw")
                                     scout_chars = scout_data.get("char_names") or []
-                                    if scout_weights is not None and scout_chars:
+                                    scout_obj_weights = scout_data.get("obj_weights_khw")
+                                    has_missing_text_bbox = any(
+                                        isinstance(it, dict)
+                                        and str(it.get("label") or "").strip().lower() == "text"
+                                        and it.get("bbox") is None
+                                        for it in (scout_ctx["layout"].get("items") or ())
+                                    )
+                                    if (
+                                        (scout_weights is not None and scout_chars)
+                                        or scout_obj_weights is not None
+                                        or has_missing_text_bbox
+                                    ):
                                         pass2_layout, orig_source_indices, scout_summary = plan_balloons_from_silhouettes(
                                             scout_ctx["layout"],
                                             scout_ctx.get("dialogue_meta") or [],
@@ -1402,6 +1421,8 @@ def register_illustration_v2(class_mappings, display_mappings):
                                             scout_chars,
                                             occ_weights_mhw=scout_data.get("occ_weights_mhw"),
                                             occ_item_indices=scout_data.get("occ_item_indices"),
+                                            obj_weights_khw=scout_obj_weights,
+                                            obj_item_indices=scout_data.get("obj_item_indices"),
                                         )
                                         logging.info(
                                             "[MOSS:SCOUT] planned %d balloon(s): %s",
@@ -1425,20 +1446,22 @@ def register_illustration_v2(class_mappings, display_mappings):
                             if raw_input_model is not None and hasattr(raw_input_model, "set_attachments"):
                                 raw_input_model.set_attachments(MOSS_SCOUT_POSITIVE_ATTACHMENT, pass2_cond)
                             positive = pass2_cond
-                            token_info = positive[0][1].get(MOSS_CHAR_TOKENS_META_KEY) if (
-                                isinstance(positive, (list, tuple)) and positive
-                                and isinstance(positive[0], (list, tuple)) and len(positive[0]) >= 2
-                                and isinstance(positive[0][1], dict)
-                            ) else None
-                            text_token_info = positive[0][1].get(MOSS_TEXT_TOKENS_META_KEY) if (
-                                isinstance(positive, (list, tuple)) and positive
-                                and isinstance(positive[0], (list, tuple)) and len(positive[0]) >= 2
-                                and isinstance(positive[0][1], dict)
-                            ) else None
+                            meta_p2 = (
+                                positive[0][1]
+                                if (
+                                    isinstance(positive, (list, tuple)) and positive
+                                    and isinstance(positive[0], (list, tuple)) and len(positive[0]) >= 2
+                                    and isinstance(positive[0][1], dict)
+                                )
+                                else {}
+                            )
+                            token_info = meta_p2.get(MOSS_CHAR_TOKENS_META_KEY)
+                            object_token_info = meta_p2.get(MOSS_OBJECT_TOKENS_META_KEY)
+                            text_token_info = meta_p2.get(MOSS_TEXT_TOKENS_META_KEY)
 
                         needs_routing = model_needs_moss_attention_routing(kwargs.get("model"))
                         should_probe_for_preview = is_first_moss_sampler and (
-                            token_info is not None or text_token_info is not None
+                            token_info is not None or object_token_info is not None or text_token_info is not None
                         )
                         if needs_routing or should_probe_for_preview:
                             cached_masks = None
@@ -1448,12 +1471,18 @@ def register_illustration_v2(class_mappings, display_mappings):
                                 and hasattr(raw_input_model, "get_attachment")
                             ):
                                 cached_masks = raw_input_model.get_attachment(MOSS_ATTN_MASKS_ATTACHMENT)
-                            if cached_masks is not None or token_info is not None or text_token_info is not None:
+                            if (
+                                cached_masks is not None
+                                or token_info is not None
+                                or object_token_info is not None
+                                or text_token_info is not None
+                            ):
                                 if is_first_moss_sampler:
                                     moss_mask_sink = {}
                                 kwargs["model"] = patch_moss_attention_router(
                                     kwargs["model"],
                                     token_info,
+                                    object_token_info=object_token_info if is_first_moss_sampler else None,
                                     text_token_info=text_token_info if is_first_moss_sampler else None,
                                     steps=int(kwargs.get("steps") or 5),
                                     cached_masks=cached_masks,
@@ -1520,15 +1549,17 @@ def register_illustration_v2(class_mappings, display_mappings):
                         self, kwargs, execute_implementation, spec["name"])
                 result = execute_implementation()
                 if is_first_moss_sampler and isinstance(moss_mask_sink, dict) and moss_mask_sink.get("exported") is not None:
-                    from .soya_moss_attention_routing import export_attention_mask_preview
+                    from .soya_moss_attention_routing import export_attention_mask_bundle
                     exported_masks = moss_mask_sink["exported"]
-                    reference = export_attention_mask_preview(exported_masks)
+                    reference, mask_entries = export_attention_mask_bundle(exported_masks)
                     face_positions = list(exported_masks.get("face_positions") or [])
                     text_positions = list(exported_masks.get("text_positions") or [])
                     mask_ui = {}
                     if reference is not None:
                         mask_ui["soya_dynamic_mask"] = [reference]
                         mask_ui["soya_moss_mask_chars"] = list(exported_masks.get("char_names") or [])
+                        if mask_entries:
+                            mask_ui["soya_moss_mask_entries"] = mask_entries
                     if face_positions:
                         mask_ui["soya_face_positions"] = face_positions
                     if text_positions:

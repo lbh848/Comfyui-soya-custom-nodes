@@ -19,6 +19,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 from typing import Optional, Sequence
 import time
 import uuid
@@ -38,10 +39,69 @@ CHARACTER_ROUTING_MODES = ("attention", "bbox")
 DEFAULT_CHARACTER_ROUTING = "bbox"
 
 MOSS_CHAR_TOKENS_META_KEY = "soya_moss_char_tokens"
+MOSS_OBJECT_TOKENS_META_KEY = "soya_moss_object_tokens"
 MOSS_TEXT_TOKENS_META_KEY = "soya_moss_text_tokens"
 MOSS_ATTN_ROUTER_KEY = "soya_moss_attention_router"
 MOSS_ATTN_ROUTER_WRAPPER_KEY = "soya_moss_attention_router"
 MOSS_ATTN_MASKS_ATTACHMENT = "soya_moss_attention_masks"
+
+_STRUCTURAL_PANEL_PREFIX_RE = re.compile(r"^\s*panel\s+\d+\b", re.IGNORECASE)
+_STRUCTURAL_PANEL_HEADER_RE = re.compile(r"^\s*panel\s+\d+\.?\s*(?:frame|region)\s*:", re.IGNORECASE)
+_PANEL_SCENE_PREFIX_RE = re.compile(r"^\s*Within\s+the\s+[^,]+?,\s*", re.IGNORECASE)
+_FRAMED_INSET_KEYWORDS = ("x-ray", "cross-section", "cutaway")
+_FRAMED_INSET_CONTAINERS = ("inset", "border", "frame")
+
+_CHAR_MASK_PALETTE = (
+    ("#ef4444", (239, 68, 68)),
+    ("#22c55e", (34, 197, 94)),
+    ("#3b82f6", (59, 130, 246)),
+    ("#ec4899", (236, 72, 153)),
+    ("#f97316", (249, 115, 22)),
+)
+_OBJECT_MASK_PALETTE = (
+    ("#f59e0b", (245, 158, 11)),
+    ("#14b8a6", (20, 184, 166)),
+    ("#84cc16", (132, 204, 22)),
+    ("#eab308", (234, 179, 8)),
+)
+_TEXT_MASK_PALETTE = (
+    ("#a855f7", (168, 85, 247)),
+    ("#38bdf8", (56, 189, 248)),
+    ("#fb7185", (251, 113, 133)),
+    ("#c084fc", (192, 132, 252)),
+)
+
+
+def is_structural_moss_object(item) -> bool:
+    """Return True when a ``label == 'object'`` item is a structural cutscene/frame bbox.
+
+    Structural objects (manga panel regions, shared ink dividers, and framed
+    x-ray/cutaway insets) are excluded from standalone object silhouette
+    extraction and keep explicit bboxes.
+    """
+    if not isinstance(item, dict) or str(item.get("label") or "").strip().lower() != "object":
+        return False
+    cap = str(item.get("caption") or "").strip().lower()
+    if not cap:
+        return False
+    if "is a distinct scene region" in cap or "ink rule separating" in cap:
+        return True
+    if _STRUCTURAL_PANEL_HEADER_RE.match(cap):
+        return True
+    if _STRUCTURAL_PANEL_PREFIX_RE.match(cap):
+        return _valid_bbox(item.get("bbox")) and not str(item.get("name") or "").strip()
+    if any(k in cap for k in _FRAMED_INSET_KEYWORDS) and any(c in cap for c in _FRAMED_INSET_CONTAINERS):
+        return True
+    return False
+
+
+def _short_label(raw: str, fallback: str, limit: int = 24) -> str:
+    text = _PANEL_SCENE_PREFIX_RE.sub("", str(raw or "").strip()).strip()
+    if not text:
+        return fallback
+    if len(text) <= limit:
+        return text
+    return text[: max(4, limit - 1)].rstrip() + "…"
 
 # 7 evenly spaced mid/late blocks out of MOSSImage's 42 layers give crisp
 # occlusion-aware silhouettes and text-box localization at <0.5s total overhead.
@@ -151,8 +211,49 @@ def _locate_character_char_spans(moss_text: str, layout: dict) -> list[tuple[str
     return list(grouped.values())
 
 
+def _locate_object_char_spans(moss_text: str, layout: dict) -> list[dict]:
+    """Find standalone (non-structural) ``label == 'object'`` caption spans inside ``moss_text``."""
+    if not isinstance(layout, dict) or not moss_text:
+        return []
+    results: list[dict] = []
+    search_from = 0
+    for source_idx, item in enumerate(layout.get("items") or ()):
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("label") or "").strip().lower() != "object":
+            continue
+        if is_structural_moss_object(item):
+            continue
+        caption = str(item.get("caption") or "").strip()
+        if not caption:
+            continue
+        escaped = json.dumps(caption, ensure_ascii=False)[1:-1]
+        idx = moss_text.find(escaped, search_from)
+        span_len = len(escaped)
+        if idx < 0:
+            idx = moss_text.find(escaped)
+        if idx < 0:
+            idx = moss_text.find(caption, search_from)
+            span_len = len(caption)
+        if idx < 0:
+            idx = moss_text.find(caption)
+            span_len = len(caption)
+        if idx < 0:
+            continue
+        search_from = idx + span_len
+        raw_name = str(item.get("name") or "").strip()
+        display_name = raw_name or _short_label(caption, f"object {len(results) + 1}")
+        results.append({
+            "object_index": len(results),
+            "source_index": source_idx,
+            "name": display_name,
+            "char_span": (idx, idx + span_len),
+        })
+    return results
+
+
 def _locate_text_value_char_spans(moss_text: str, layout: dict) -> list[dict]:
-    """Find ``label == 'text'`` dialogue string character spans inside ``moss_text``."""
+    """Find ``label == 'text'`` dialogue value and balloon-caption spans inside ``moss_text``."""
     if not isinstance(layout, dict) or not moss_text:
         return []
     size = layout.get("image_size") if isinstance(layout.get("image_size"), dict) else {}
@@ -172,6 +273,22 @@ def _locate_text_value_char_spans(moss_text: str, layout: dict) -> list[dict]:
         spoken = str(item.get("text") or "").strip()
         if not spoken:
             continue
+        caption = str(item.get("caption") or "").strip()
+        caption_span = None
+        if caption:
+            escaped_cap = json.dumps(caption, ensure_ascii=False)[1:-1]
+            cpos = moss_text.find(escaped_cap, search_from)
+            clen = len(escaped_cap)
+            if cpos < 0:
+                cpos = moss_text.find(escaped_cap)
+            if cpos < 0:
+                cpos = moss_text.find(caption, search_from)
+                clen = len(caption)
+            if cpos < 0:
+                cpos = moss_text.find(caption)
+                clen = len(caption)
+            if cpos >= 0:
+                caption_span = (cpos, cpos + clen)
         escaped_val = json.dumps(spoken, ensure_ascii=False)
         needle = f'"text":{escaped_val}'
         pos = moss_text.find(needle, search_from)
@@ -205,7 +322,9 @@ def _locate_text_value_char_spans(moss_text: str, layout: dict) -> list[dict]:
             "text_index": len(results),
             "source_index": source_idx,
             "text": spoken,
+            "label": _short_label(spoken, f"text {len(results) + 1}", limit=18),
             "char_span": (val_start, val_end),
+            "caption_span": caption_span,
             "json_bbox": json_bbox,
         })
     return results
@@ -303,23 +422,55 @@ def _map_char_span_to_tokens(
     return list(range(s, e)), e
 
 
-def extract_moss_text_tokens(
+def _content_complement_tokens(
+    moss_text: str,
+    text_len: int,
+    inner_tok,
+    offsets,
+    content_start: int,
+    content_end: int,
+    used_tokens: set[int],
+) -> list[int]:
+    if offsets is not None:
+        return [
+            i for i, (a, b) in enumerate(offsets)
+            if b > content_start and a < content_end and i not in used_tokens
+        ]
+    if inner_tok is None:
+        return []
+    lo_bound = 0
+    hi_bound = text_len
+    if not moss_text.startswith("<|im_start|>"):
+        try:
+            lo_bound = len(inner_tok("<|im_start|>user\n", add_special_tokens=False)["input_ids"])
+            suf_len = len(inner_tok("<|im_end|>\n<|im_start|>assistant\n<think>\n", add_special_tokens=False)["input_ids"])
+            hi_bound = max(lo_bound, text_len - suf_len)
+        except Exception:
+            lo_bound = 3 if text_len > 12 else 0
+            hi_bound = text_len - 6 if text_len > 12 else text_len
+    return [i for i in range(lo_bound, hi_bound) if i not in used_tokens]
+
+
+def extract_moss_object_tokens(
     clip,
     moss_text: str,
     layout: dict,
     tokens_dict=None,
-    orig_source_indices: Optional[dict[int, int]] = None,
+    orig_object_item_indices: Optional[dict[int, int]] = None,
 ) -> Optional[dict]:
-    """Map ``label == 'text'`` dialogue strings in ``moss_text`` to token index spans."""
-    raw_items = _locate_text_value_char_spans(moss_text, layout)
+    """Map standalone non-structural ``label == 'object'`` captions in ``moss_text`` to token spans."""
+    raw_items = _locate_object_char_spans(moss_text, layout)
     if not raw_items or clip is None:
         return None
     state = _resolve_moss_tokenizer_state(clip, moss_text, tokens_dict=tokens_dict)
     if state is None:
         return None
-    flat_ids, text_len, inner_tok, offsets, offset_shift, stripped_lead, _, _ = state
+    flat_ids, text_len, inner_tok, offsets, offset_shift, stripped_lead, content_start, content_end = state
 
     mapped_items: list[dict] = []
+    object_names: list[str] = []
+    object_item_indices: list[int] = []
+    used_tokens: set[int] = set()
     search_tok = 0
     for entry in raw_items:
         cs, ce = entry["char_span"]
@@ -329,6 +480,70 @@ def extract_moss_text_tokens(
         )
         if not idxs:
             continue
+        used_tokens.update(idxs)
+        source_index = int(entry["source_index"])
+        if isinstance(orig_object_item_indices, dict) and source_index in orig_object_item_indices:
+            source_index = int(orig_object_item_indices[source_index])
+        mapped_items.append({
+            "object_index": entry["object_index"],
+            "source_index": source_index,
+            "name": entry["name"],
+            "token_indices": idxs,
+        })
+        object_names.append(entry["name"])
+        object_item_indices.append(source_index)
+    if not mapped_items:
+        return None
+    non_object_tokens = _content_complement_tokens(
+        moss_text, text_len, inner_tok, offsets, content_start, content_end, used_tokens,
+    )
+    return {
+        "object_items": mapped_items,
+        "object_names": object_names,
+        "object_item_indices": object_item_indices,
+        "non_object_tokens": non_object_tokens,
+        "text_len": text_len,
+    }
+
+
+def extract_moss_text_tokens(
+    clip,
+    moss_text: str,
+    layout: dict,
+    tokens_dict=None,
+    orig_source_indices: Optional[dict[int, int]] = None,
+) -> Optional[dict]:
+    """Map ``label == 'text'`` dialogue strings and balloon captions in ``moss_text`` to token spans."""
+    raw_items = _locate_text_value_char_spans(moss_text, layout)
+    if not raw_items or clip is None:
+        return None
+    state = _resolve_moss_tokenizer_state(clip, moss_text, tokens_dict=tokens_dict)
+    if state is None:
+        return None
+    flat_ids, text_len, inner_tok, offsets, offset_shift, stripped_lead, content_start, content_end = state
+
+    mapped_items: list[dict] = []
+    used_text_tokens: set[int] = set()
+    search_tok = 0
+    for entry in raw_items:
+        cs, ce = entry["char_span"]
+        idxs, search_tok = _map_char_span_to_tokens(
+            cs, ce, moss_text, flat_ids, text_len, inner_tok, offsets,
+            offset_shift, stripped_lead, search_tok=search_tok,
+        )
+        if not idxs:
+            continue
+        balloon_set = set(idxs)
+        cap_span = entry.get("caption_span")
+        if cap_span is not None:
+            cap_idxs, _ = _map_char_span_to_tokens(
+                cap_span[0], cap_span[1], moss_text, flat_ids, text_len, inner_tok, offsets,
+                offset_shift, stripped_lead, search_tok=0,
+            )
+            if cap_idxs:
+                balloon_set.update(cap_idxs)
+        balloon_idxs = sorted(balloon_set)
+        used_text_tokens.update(balloon_idxs)
         source_index = entry["source_index"]
         if isinstance(orig_source_indices, dict) and source_index in orig_source_indices:
             source_index = int(orig_source_indices[source_index])
@@ -336,13 +551,19 @@ def extract_moss_text_tokens(
             "text_index": entry["text_index"],
             "source_index": source_index,
             "text": entry["text"],
+            "label": entry["label"],
             "token_indices": idxs,
+            "balloon_token_indices": balloon_idxs,
             "json_bbox": entry["json_bbox"],
         })
     if not mapped_items:
         return None
+    non_text_tokens = _content_complement_tokens(
+        moss_text, text_len, inner_tok, offsets, content_start, content_end, used_text_tokens,
+    )
     return {
         "text_items": mapped_items,
+        "non_text_tokens": non_text_tokens,
         "text_len": text_len,
     }
 
@@ -972,6 +1193,7 @@ class MossAttentionRouter:
         self,
         token_info: Optional[dict],
         *,
+        object_token_info: Optional[dict] = None,
         text_token_info: Optional[dict] = None,
         steps: int = 5,
         cached_masks: Optional[dict] = None,
@@ -988,6 +1210,7 @@ class MossAttentionRouter:
         self.switch_step, self.max_record_step = schedule_for_steps(
             self.steps, has_cached_masks=self.cached_masks is not None,
         )
+        oinfo = object_token_info if isinstance(object_token_info, dict) else {}
         tinfo = text_token_info if isinstance(text_token_info, dict) else {}
         if self.cached_masks is not None:
             self.char_keys: list[str] = list(self.cached_masks.get("char_keys") or [])
@@ -997,8 +1220,15 @@ class MossAttentionRouter:
             self.occ_char_names: list[str] = []
             self.occ_spans: list[torch.Tensor] = []
             self.bg_span: Optional[torch.Tensor] = None
+            self.object_items: list[dict] = []
+            self.object_names: list[str] = list(self.cached_masks.get("obj_names") or [])
+            self.object_item_indices: list[int] = [int(v) for v in (self.cached_masks.get("obj_item_indices") or [])]
+            self.object_item_spans: list[torch.Tensor] = []
+            self.non_object_span: Optional[torch.Tensor] = None
             self.text_items: list[dict] = []
             self.text_item_spans: list[torch.Tensor] = []
+            self.text_balloon_spans: list[torch.Tensor] = []
+            self.non_text_span: Optional[torch.Tensor] = None
             self.text_len: int = 0
         else:
             info = token_info or {}
@@ -1017,13 +1247,29 @@ class MossAttentionRouter:
             ]
             bg = info.get("bg_tokens") or []
             self.bg_span = torch.tensor(bg, dtype=torch.long) if bg else None
+            raw_obj_items = list(oinfo.get("object_items") or [])
+            self.object_items = [item for item in raw_obj_items if isinstance(item, dict) and item.get("token_indices")]
+            self.object_names = [str(item.get("name") or "") for item in self.object_items]
+            self.object_item_indices = [int(item.get("source_index", idx)) for idx, item in enumerate(self.object_items)]
+            self.object_item_spans = [
+                torch.tensor(item["token_indices"], dtype=torch.long)
+                for item in self.object_items
+            ]
+            non_obj = oinfo.get("non_object_tokens") or []
+            self.non_object_span = torch.tensor(non_obj, dtype=torch.long) if non_obj else None
             raw_text_items = list(tinfo.get("text_items") or [])
             self.text_items = [item for item in raw_text_items if isinstance(item, dict) and item.get("token_indices")]
             self.text_item_spans = [
                 torch.tensor(item["token_indices"], dtype=torch.long)
                 for item in self.text_items
             ]
-            self.text_len = int(info.get("text_len") or tinfo.get("text_len") or 0)
+            self.text_balloon_spans = [
+                torch.tensor(item.get("balloon_token_indices") or item["token_indices"], dtype=torch.long)
+                for item in self.text_items
+            ]
+            non_txt = tinfo.get("non_text_tokens") or []
+            self.non_text_span = torch.tensor(non_txt, dtype=torch.long) if non_txt else None
+            self.text_len = int(info.get("text_len") or oinfo.get("text_len") or tinfo.get("text_len") or 0)
 
         self._latent_format = latent_format if (face_tracking and self.cached_masks is None) else None
         self._face_detector = face_detector
@@ -1037,8 +1283,13 @@ class MossAttentionRouter:
         self._acc_char: Optional[torch.Tensor] = None
         self._acc_occ: Optional[torch.Tensor] = None
         self._acc_bg: Optional[torch.Tensor] = None
+        self._acc_obj: Optional[torch.Tensor] = None
+        self._acc_non_obj: Optional[torch.Tensor] = None
         self._acc_text: Optional[torch.Tensor] = None
+        self._acc_text_sil: Optional[torch.Tensor] = None
+        self._acc_non_text: Optional[torch.Tensor] = None
         self._acc_count = 0
+        self._obj_acc_count = 0
         self._text_acc_count = 0
         self._weights_cache: Optional[torch.Tensor] = None
         self._weights_cache_count = -1
@@ -1057,8 +1308,13 @@ class MossAttentionRouter:
         self._acc_char = None
         self._acc_occ = None
         self._acc_bg = None
+        self._acc_obj = None
+        self._acc_non_obj = None
         self._acc_text = None
+        self._acc_text_sil = None
+        self._acc_non_text = None
         self._acc_count = 0
+        self._obj_acc_count = 0
         self._text_acc_count = 0
         self._weights_cache = None
         self._weights_cache_count = -1
@@ -1071,7 +1327,8 @@ class MossAttentionRouter:
 
     @property
     def active(self) -> bool:
-        return (bool(self.char_keys) or bool(self.text_items)) and (self.cached_masks is not None or self.text_len > 0)
+        has_targets = bool(self.char_keys) or bool(self.object_item_spans) or bool(self.text_items)
+        return has_targets and (self.cached_masks is not None or self.text_len > 0)
 
     @property
     def can_observe_faces(self) -> bool:
@@ -1097,8 +1354,13 @@ class MossAttentionRouter:
                     self._acc_char = None
                     self._acc_occ = None
                     self._acc_bg = None
+                    self._acc_obj = None
+                    self._acc_non_obj = None
                     self._acc_text = None
+                    self._acc_text_sil = None
+                    self._acc_non_text = None
                     self._acc_count = 0
+                    self._obj_acc_count = 0
                     self._text_acc_count = 0
                     self._weights_cache = None
                     self._weights_cache_count = -1
@@ -1295,17 +1557,53 @@ class MossAttentionRouter:
                 out[int(pos["source_index"])] = list(pos["bbox"])
         return out
 
+    def _object_weights_khw(self) -> Optional[torch.Tensor]:
+        if self.cached_masks is not None:
+            return self.cached_masks.get("obj_weights_khw")
+        if self._acc_obj is None or self._obj_acc_count <= 0:
+            return None
+        mean_obj = self._acc_obj / float(self._obj_acc_count)
+        mean_non_obj = None if self._acc_non_obj is None else (self._acc_non_obj / float(self._obj_acc_count))
+        return compute_attention_weights(
+            mean_obj,
+            mean_non_obj,
+            blur_sigma=1.0,
+            fg_low=0.18,
+            fg_high=0.42,
+        )
+
+    def _text_silhouette_weights_thw(self) -> Optional[torch.Tensor]:
+        if self.cached_masks is not None:
+            return self.cached_masks.get("text_weights_thw")
+        if self._acc_text_sil is None or self._text_acc_count <= 0:
+            return None
+        mean_txt = self._acc_text_sil / float(self._text_acc_count)
+        mean_non_txt = None if self._acc_non_text is None else (self._acc_non_text / float(self._text_acc_count))
+        return compute_attention_weights(
+            mean_txt,
+            mean_non_txt,
+            blur_sigma=1.0,
+            fg_low=0.18,
+            fg_high=0.42,
+        )
+
     def export_cached_masks(self) -> Optional[dict]:
-        """Return converged ``(C, H, W)`` CPU weights, matched faces, and text positions."""
+        """Return converged character, standalone-object, and text-bubble silhouettes."""
         weights = self._current_weights_chw()
+        obj_weights = self._object_weights_khw()
+        text_weights = self._text_silhouette_weights_thw()
         text_positions = self.export_text_positions()
-        if weights is None and not text_positions:
+        if weights is None and obj_weights is None and text_weights is None and not text_positions:
             return None
         occ_weights = None
         if self.record_occurrences and self._acc_occ is not None and self._acc_count > 0:
             mean_occ = self._acc_occ / float(self._acc_count)
             mean_bg = None if self._acc_bg is None else (self._acc_bg / float(self._acc_count))
             occ_weights = compute_attention_weights(mean_occ, mean_bg).detach().cpu().clone()
+        text_labels = [
+            str(item.get("label") or _short_label(item.get("text") or "", f"text {idx + 1}", limit=18))
+            for idx, item in enumerate(self.text_items)
+        ] if self.text_items else list((self.cached_masks or {}).get("text_labels") or [])
         return {
             "char_names": list(self.char_names),
             "char_keys": list(self.char_keys),
@@ -1313,6 +1611,11 @@ class MossAttentionRouter:
             "occ_weights_mhw": occ_weights,
             "occ_item_indices": list(self.occ_item_indices),
             "occ_char_names": list(self.occ_char_names),
+            "obj_names": list(self.object_names),
+            "obj_item_indices": list(self.object_item_indices),
+            "obj_weights_khw": obj_weights.detach().cpu().clone() if obj_weights is not None else None,
+            "text_labels": text_labels,
+            "text_weights_thw": text_weights.detach().cpu().clone() if text_weights is not None else None,
             "face_positions": self.export_face_positions(),
             "text_positions": text_positions,
         }
@@ -1385,16 +1688,48 @@ class MossAttentionRouter:
                         self._acc_bg += bg_map
                 self._acc_count += 1
 
+            if self.object_item_spans:
+                obj_maps = [
+                    probs[:, sp.to(dev)].sum(dim=-1).view(self._lat_h, self._lat_w).cpu()
+                    for sp in self.object_item_spans
+                ]
+                obj_stack = torch.stack(obj_maps, dim=0)
+                non_obj_map = None
+                if self.non_object_span is not None and self.non_object_span.numel() > 0:
+                    non_obj_map = probs[:, self.non_object_span.to(dev)].sum(dim=-1).view(self._lat_h, self._lat_w).cpu()
+                if self._acc_obj is None:
+                    self._acc_obj = obj_stack
+                    self._acc_non_obj = non_obj_map
+                else:
+                    self._acc_obj += obj_stack
+                    if self._acc_non_obj is not None and non_obj_map is not None:
+                        self._acc_non_obj += non_obj_map
+                self._obj_acc_count += 1
+
             if self.text_item_spans:
                 text_maps = [
                     probs[:, sp.to(dev)].sum(dim=-1).view(self._lat_h, self._lat_w).cpu()
                     for sp in self.text_item_spans
                 ]
                 txt_stack = torch.stack(text_maps, dim=0)
+                text_sil_maps = [
+                    probs[:, sp.to(dev)].sum(dim=-1).view(self._lat_h, self._lat_w).cpu()
+                    for sp in self.text_balloon_spans
+                ]
+                txt_sil_stack = torch.stack(text_sil_maps, dim=0)
+                non_txt_map = None
+                if self.non_text_span is not None and self.non_text_span.numel() > 0:
+                    non_txt_map = probs[:, self.non_text_span.to(dev)].sum(dim=-1).view(self._lat_h, self._lat_w).cpu()
                 if self._acc_text is None:
                     self._acc_text = txt_stack
+                    self._acc_text_sil = txt_sil_stack
+                    self._acc_non_text = non_txt_map
                 else:
                     self._acc_text += txt_stack
+                    if self._acc_text_sil is not None:
+                        self._acc_text_sil += txt_sil_stack
+                    if self._acc_non_text is not None and non_txt_map is not None:
+                        self._acc_non_text += non_txt_map
                 self._text_acc_count += 1
 
             del probs
@@ -1434,56 +1769,114 @@ def model_needs_moss_attention_routing(model) -> bool:
     return False
 
 
-def export_attention_mask_preview(exported_masks: Optional[dict], *, max_side: int = 512) -> Optional[dict]:
-    """Export converged ``(C, H, W)`` attention silhouette weights as a ComfyUI temp RGB PNG.
-
-    Uses the same ``soya_dynamic_masks`` temp subfolder and R/G/B channel mapping
-    as ``soya_face_tracking.FaceTracker.export`` so the server's ``FACE · 최종 마스크``
-    and workflow preview consumers display it directly.
-    """
+def _collect_preview_layers(exported_masks: Optional[dict]) -> list[tuple[torch.Tensor, dict]]:
+    """Collect active character, standalone-object, and text-bubble silhouette layers + legend metadata."""
     if not isinstance(exported_masks, dict):
-        return None
-    weights = exported_masks.get("weights_chw")
-    if not torch.is_tensor(weights) or weights.ndim != 3 or weights.shape[0] == 0:
-        return None
-    if weights.shape[1] <= 0 or weights.shape[2] <= 0 or float(weights.max()) <= 0.0:
-        return None
+        return []
+    layers: list[tuple[torch.Tensor, dict]] = []
+
+    def _append_group(
+        tensor_key: str,
+        names_key: str,
+        kind: str,
+        palette: Sequence[tuple[str, tuple[int, int, int]]],
+        prefix: str,
+    ) -> None:
+        tensor = exported_masks.get(tensor_key)
+        if not torch.is_tensor(tensor) or tensor.ndim != 3 or tensor.shape[0] == 0:
+            return
+        if tensor.shape[1] <= 0 or tensor.shape[2] <= 0:
+            return
+        names = list(exported_masks.get(names_key) or [])
+        for idx in range(int(tensor.shape[0])):
+            ch = tensor[idx].detach().to(device="cpu", dtype=torch.float32)
+            if float(ch.max()) <= 0.05:
+                continue
+            hex_color, rgb = palette[idx % len(palette)]
+            name = str(names[idx]).strip() if idx < len(names) and str(names[idx]).strip() else f"{prefix} {idx + 1}"
+            entry = {
+                "name": name,
+                "kind": kind,
+                "color": hex_color,
+                "_rgb": rgb,
+            }
+            if kind == "character" and idx < 3:
+                entry["channel"] = "RGB"[idx]
+            layers.append((ch, entry))
+
+    _append_group("weights_chw", "char_names", "character", _CHAR_MASK_PALETTE, "character")
+    _append_group("obj_weights_khw", "obj_names", "object", _OBJECT_MASK_PALETTE, "object")
+    _append_group("text_weights_thw", "text_labels", "text", _TEXT_MASK_PALETTE, "text")
+    return layers
+
+
+def export_attention_mask_bundle(
+    exported_masks: Optional[dict],
+    *,
+    max_side: int = 512,
+) -> tuple[Optional[dict], list[dict]]:
+    """Export character, standalone-object, and text-bubble silhouettes as a temp RGB PNG + legend entries."""
+    layers = _collect_preview_layers(exported_masks)
+    if not layers:
+        return None, []
     import folder_paths
 
     try:
-        src = weights[:3].detach().to(device="cpu", dtype=torch.float32)
-        lat_h, lat_w = int(src.shape[-2]), int(src.shape[-1])
-        scale = min(4.0, float(max_side) / float(max(lat_h, lat_w)))
-        out_h = max(lat_h, int(round(lat_h * scale)))
-        out_w = max(lat_w, int(round(lat_w * scale)))
-        if (out_h, out_w) != (lat_h, lat_w):
-            resized = F.interpolate(
-                src.unsqueeze(0),
-                size=(out_h, out_w),
-                mode="bilinear",
-                align_corners=False,
-            ).squeeze(0).clamp(0.0, 1.0)
-        else:
-            resized = src.clamp(0.0, 1.0)
-        arr = resized.numpy()
-        rgb = np.zeros((out_h, out_w, 3), dtype=np.uint8)
-        for index in range(min(3, arr.shape[0])):
-            rgb[:, :, index] = np.clip(arr[index] * 255.0, 0.0, 255.0).astype(np.uint8)
+        ref_h, ref_w = int(layers[0][0].shape[-2]), int(layers[0][0].shape[-1])
+        scale = min(4.0, float(max_side) / float(max(ref_h, ref_w)))
+        out_h = max(ref_h, int(round(ref_h * scale)))
+        out_w = max(ref_w, int(round(ref_w * scale)))
+
+        pure_rgb_chars = (
+            len(layers) <= 3
+            and all(meta["kind"] == "character" for _, meta in layers)
+        )
+        rgb_f = np.zeros((out_h, out_w, 3), dtype=np.float32)
+        entries: list[dict] = []
+        for idx, (ch, meta) in enumerate(layers):
+            if (int(ch.shape[-2]), int(ch.shape[-1])) != (out_h, out_w):
+                resized = F.interpolate(
+                    ch.unsqueeze(0).unsqueeze(0),
+                    size=(out_h, out_w),
+                    mode="bilinear",
+                    align_corners=False,
+                ).squeeze(0).squeeze(0).clamp(0.0, 1.0)
+            else:
+                resized = ch.clamp(0.0, 1.0)
+            arr = resized.numpy()
+            if pure_rgb_chars:
+                rgb_f[:, :, idx] = np.maximum(rgb_f[:, :, idx], arr * 255.0)
+            else:
+                cr, cg, cb = meta["_rgb"]
+                rgb_f[:, :, 0] = np.maximum(rgb_f[:, :, 0], arr * float(cr))
+                rgb_f[:, :, 1] = np.maximum(rgb_f[:, :, 1], arr * float(cg))
+                rgb_f[:, :, 2] = np.maximum(rgb_f[:, :, 2], arr * float(cb))
+            clean_entry = {k: v for k, v in meta.items() if not k.startswith("_")}
+            entries.append(clean_entry)
+
+        rgb = np.clip(rgb_f, 0.0, 255.0).astype(np.uint8)
         subfolder = "soya_dynamic_masks"
         directory = Path(folder_paths.get_temp_directory()) / subfolder
         directory.mkdir(parents=True, exist_ok=True)
         filename = f"mask_{uuid.uuid4().hex}.png"
         Image.fromarray(rgb).save(directory / filename, format="PNG", optimize=True)
-        return {"filename": filename, "subfolder": subfolder, "type": "temp"}
+        return {"filename": filename, "subfolder": subfolder, "type": "temp"}, entries
     except Exception as exc:
         log.warning("[MOSS:ATTN] Mask preview export failed: %s", exc)
-        return None
+        return None, []
+
+
+def export_attention_mask_preview(exported_masks: Optional[dict], *, max_side: int = 512) -> Optional[dict]:
+    """Export converged attention silhouette weights as a ComfyUI temp RGB PNG."""
+    reference, _ = export_attention_mask_bundle(exported_masks, max_side=max_side)
+    return reference
 
 
 def patch_moss_attention_router(
     model,
     token_info: Optional[dict],
     *,
+    object_token_info: Optional[dict] = None,
     text_token_info: Optional[dict] = None,
     steps: int = 5,
     cached_masks: Optional[dict] = None,
@@ -1497,6 +1890,7 @@ def patch_moss_attention_router(
     latent_format = getattr(getattr(model, "model", None), "latent_format", None)
     router = MossAttentionRouter(
         token_info,
+        object_token_info=object_token_info,
         text_token_info=text_token_info,
         steps=steps,
         cached_masks=cached_masks,
@@ -1557,12 +1951,13 @@ def patch_moss_attention_router(
                 if isinstance(mask_sink, dict):
                     mask_sink["exported"] = exported
             log.info(
-                "[MOSS:ATTN] finished: mode=%s chars=%s texts=%d steps_probed=%d layers_sampled=%d faces_matched=%d",
+                "[MOSS:ATTN] finished: mode=%s chars=%s objs=%s texts=%d steps_probed=%d layers_sampled=%d faces_matched=%d",
                 "cached-hires" if router.cached_masks is not None else f"1pass(switch={router.switch_step})",
                 router.char_names,
+                router.object_names,
                 len(router.text_items),
                 min(router._cond_step, router.max_record_step),
-                max(router._acc_count, router._text_acc_count),
+                max(router._acc_count, router._obj_acc_count, router._text_acc_count),
                 len(router._matched_faces),
             )
 
@@ -1579,9 +1974,10 @@ def patch_moss_attention_router(
     patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, MOSS_ATTN_ROUTER_WRAPPER_KEY, sample_wrapper)
 
     log.info(
-        "[MOSS:ATTN] enabled: mode=%s chars=%s texts=%d switch_step=%d max_record_step=%d face_tracking=%s",
+        "[MOSS:ATTN] enabled: mode=%s chars=%s objs=%s texts=%d switch_step=%d max_record_step=%d face_tracking=%s",
         "cached-hires" if router.cached_masks is not None else "online-1pass",
         router.char_names,
+        router.object_names,
         len(router.text_items),
         router.switch_step,
         router.max_record_step,

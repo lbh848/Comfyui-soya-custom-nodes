@@ -127,7 +127,7 @@ def should_run_balloon_scout(payload: Any) -> bool:
     """Return True when the MOSS request should use 1-step attention balloon scouting."""
     if not isinstance(payload, dict):
         return False
-    from .soya_moss_attention_routing import resolve_character_routing
+    from .soya_moss_attention_routing import is_structural_moss_object, resolve_character_routing
 
     if resolve_character_routing(payload) != "attention":
         return False
@@ -152,41 +152,56 @@ def should_run_balloon_scout(payload: Any) -> bool:
     layout = payload.get("moss") if isinstance(payload.get("moss"), dict) else {}
     items = layout.get("items") if isinstance(layout.get("items"), list) else []
     has_char = False
+    has_obj = False
     has_text = False
+    has_missing_text_bbox = False
     for item in items:
         if not isinstance(item, dict):
             continue
         lbl = str(item.get("label") or "").strip().lower()
         if lbl == "character" and str(item.get("name") or "").strip():
             has_char = True
+        elif lbl == "object" and not is_structural_moss_object(item) and str(item.get("caption") or "").strip():
+            has_obj = True
         elif lbl == "text" and str(item.get("text") or "").strip():
             has_text = True
-        if has_char and has_text:
-            return True
-    return False
+            if item.get("bbox") is None:
+                has_missing_text_bbox = True
+    return has_text and (has_char or has_obj or has_missing_text_bbox)
 
 
-def build_scout_layout(layout: dict) -> tuple[dict, dict[int, int]]:
-    """Return ``(scout_layout, orig_char_item_indices)`` with ``label == 'text'`` items removed.
+def build_scout_layout_with_maps(layout: dict) -> tuple[dict, dict[int, int], dict[int, int]]:
+    """Return ``(scout_layout, orig_char_item_indices, orig_object_item_indices)`` without ``label == 'text'``.
 
     Non-text items stay in their exact original order so the serialized scout
     prompt forms an exact causal prefix of the Pass-2 prompt when text items
-    are appended at the end. ``orig_char_item_indices`` maps each character
-    item's index in ``scout_layout['items']`` back to its original index in
-    ``layout['items']``.
+    are appended at the end.
     """
+    from .soya_moss_attention_routing import is_structural_moss_object
+
     out = copy.deepcopy(layout)
     items = out.get("items") if isinstance(out.get("items"), list) else []
     kept: list[dict] = []
     orig_char_item_indices: dict[int, int] = {}
+    orig_object_item_indices: dict[int, int] = {}
     for orig_idx, item in enumerate(items):
         if isinstance(item, dict) and str(item.get("label") or "").strip().lower() == "text":
             continue
         new_idx = len(kept)
-        if isinstance(item, dict) and str(item.get("label") or "").strip().lower() == "character":
-            orig_char_item_indices[new_idx] = orig_idx
+        if isinstance(item, dict):
+            lbl = str(item.get("label") or "").strip().lower()
+            if lbl == "character":
+                orig_char_item_indices[new_idx] = orig_idx
+            elif lbl == "object" and not is_structural_moss_object(item):
+                orig_object_item_indices[new_idx] = orig_idx
         kept.append(item)
     out["items"] = kept
+    return out, orig_char_item_indices, orig_object_item_indices
+
+
+def build_scout_layout(layout: dict) -> tuple[dict, dict[int, int]]:
+    """Return ``(scout_layout, orig_char_item_indices)`` with ``label == 'text'`` items removed."""
+    out, orig_char_item_indices, _ = build_scout_layout_with_maps(layout)
     return out, orig_char_item_indices
 
 
@@ -604,6 +619,55 @@ def _build_size_candidates(
     return candidates
 
 
+def _estimate_default_balloon_size(
+    *,
+    balloon_text: str,
+    balloon: str,
+    max_bw: float,
+    max_bh: float,
+    pw: float,
+    ph: float,
+    img_w: float,
+    img_h: float,
+    is_fullpage_free: bool,
+) -> tuple[float, float]:
+    """Estimate a compact horizontal normalized ``(bw, bh)`` directly from dialogue text length."""
+    text = str(balloon_text or "").strip()
+    eff_chars = sum(
+        1.0 if ord(ch) > 0x2E7F else (0.35 if ch.isspace() else 0.58)
+        for ch in text
+    )
+    eff_chars = max(3.0, eff_chars)
+    safe_w = max(16.0, float(img_w))
+    safe_h = max(16.0, float(img_h))
+
+    if balloon == "narration":
+        if eff_chars <= 14.0:
+            px_w, px_h = max(200.0, min(360.0, eff_chars * 24.0 + 76.0)), 104.0
+        elif eff_chars <= 28.0:
+            px_w, px_h = max(260.0, min(460.0, (eff_chars * 0.56) * 25.0 + 82.0)), 132.0
+        else:
+            px_w, px_h = max(300.0, min(520.0, (eff_chars * 0.42) * 25.0 + 90.0)), 162.0
+    elif eff_chars <= 10.0:
+        px_w = max(180.0, min(305.0, eff_chars * 27.0 + 72.0))
+        px_h = 116.0 if eff_chars <= 6.0 else 128.0
+    elif eff_chars <= 22.0:
+        px_w = max(235.0, min(395.0, (eff_chars * 0.58) * 28.0 + 78.0))
+        px_h = 142.0 if eff_chars <= 16.0 else 156.0
+    else:
+        px_w = max(280.0, min(460.0, (eff_chars * 0.43) * 28.0 + 86.0))
+        px_h = 172.0 if eff_chars <= 32.0 else 190.0
+
+    bw_cap = min(max_bw, pw * (0.44 if is_fullpage_free else 0.68))
+    bh_cap = min(max_bh, ph * (0.24 if is_fullpage_free else 0.34))
+    bw = min(bw_cap, max(0.10, px_w / safe_w))
+    bh = min(bh_cap, max(0.06, px_h / safe_h))
+    # Preserve horizontal orientation (wider than tall in pixels).
+    min_horiz_bw = min(max_bw, (bh * safe_h * 1.15) / safe_w)
+    bw = max(bw, min_horiz_bw)
+    return bw, bh
+
+
 def _choose_balloon_box(
     *,
     weights_np: np.ndarray,
@@ -611,12 +675,14 @@ def _choose_balloon_box(
     panel_shape: str,
     excluded_boxes: Sequence[Sequence[float]],
     placed_boxes: Sequence[Sequence[float]],
-    orig_box: Sequence[float],
+    orig_box: Optional[Sequence[float]],
     panel_chars: dict[Any, dict[str, Any]],
     speaker_key: Any,
     wants_tail: bool,
     prev_balloon_center: Optional[tuple[float, float]],
     balloon_text: str = "",
+    balloon: str = "oval",
+    obj_weights_np: Optional[np.ndarray] = None,
     img_w: float = 1024.0,
     img_h: float = 1024.0,
 ) -> list[float]:
@@ -627,11 +693,6 @@ def _choose_balloon_box(
     ph = max(0.05, py1 - py0)
     is_fullpage_free = panel_shape in {"borderless", "unstructured"}
 
-    orig_bw = max(0.06, float(orig_box[2]) - float(orig_box[0]))
-    orig_bh = max(0.04, float(orig_box[3]) - float(orig_box[1]))
-    orig_cx = (float(orig_box[0]) + float(orig_box[2])) * 0.5
-    orig_cy = (float(orig_box[1]) + float(orig_box[3])) * 0.5
-
     pad_x = min(0.02, max(0.010, pw * 0.018))
     pad_y = min(0.02, max(0.010, ph * 0.018))
     inner_x0 = px0 + pad_x
@@ -641,8 +702,29 @@ def _choose_balloon_box(
     max_bw = max(0.06, inner_x1 - inner_x0)
     max_bh = max(0.04, inner_y1 - inner_y0)
 
+    has_orig_box = orig_box is not None and len(orig_box) == 4
+    if has_orig_box:
+        orig_bw = max(0.06, float(orig_box[2]) - float(orig_box[0]))
+        orig_bh = max(0.04, float(orig_box[3]) - float(orig_box[1]))
+        orig_cx = (float(orig_box[0]) + float(orig_box[2])) * 0.5
+        orig_cy = (float(orig_box[1]) + float(orig_box[3])) * 0.5
+    else:
+        orig_bw, orig_bh = _estimate_default_balloon_size(
+            balloon_text=balloon_text,
+            balloon=balloon,
+            max_bw=max_bw,
+            max_bh=max_bh,
+            pw=pw,
+            ph=ph,
+            img_w=img_w,
+            img_h=img_h,
+            is_fullpage_free=is_fullpage_free,
+        )
+        orig_cx = inner_x0 + min(max_bw, orig_bw) * 0.5
+        orig_cy = inner_y0 + min(max_bh, orig_bh) * 0.5
+
     # Build silhouette & face penalty field on the latent grid (H, W).
-    occ_all = np.clip(weights_np.sum(axis=0), 0.0, 1.0).astype(np.float32)
+    occ_all = np.clip(weights_np.sum(axis=0), 0.0, 1.0).astype(np.float32) if weights_np.shape[0] > 0 else np.zeros((H, W), dtype=np.float32)
     if is_fullpage_free:
         # Full-page borderless/unstructured scenes contain characters in lower panels
         # or insets near y=0; do NOT discount top-of-page occupancy.
@@ -658,6 +740,18 @@ def _choose_balloon_box(
             1.0,
         ).astype(np.float32)
         pen_field = occ_all * headroom_scale
+
+    # Penalize covering standalone independent objects/props (lighter than faces so
+    # faces always win if space is tight, strong enough to avoid hiding key props).
+    if obj_weights_np is not None and obj_weights_np.size > 0:
+        if obj_weights_np.ndim == 3 and obj_weights_np.shape[1:] == (H, W):
+            obj_occ = np.clip(obj_weights_np.sum(axis=0), 0.0, 1.0).astype(np.float32)
+        elif obj_weights_np.ndim == 2 and obj_weights_np.shape == (H, W):
+            obj_occ = np.clip(obj_weights_np, 0.0, 1.0).astype(np.float32)
+        else:
+            obj_occ = None
+        if obj_occ is not None:
+            pen_field = pen_field + obj_occ * 1.35
 
     spk_info = panel_chars.get(speaker_key) if (wants_tail and speaker_key is not None) else None
     other_infos = [
@@ -716,7 +810,16 @@ def _choose_balloon_box(
     )
 
     best_score = float("inf")
-    best_box = list(orig_box)
+    best_box = (
+        list(orig_box)
+        if has_orig_box
+        else [
+            round(inner_x0, 5),
+            round(inner_y0, 5),
+            round(min(inner_x1, inner_x0 + min(max_bw, orig_bw)), 5),
+            round(min(inner_y1, inner_y0 + min(max_bh, orig_bh)), 5),
+        ]
+    )
 
     ix_lo = max(0, int(math.floor(inner_x0 * W)))
     ix_hi_lim = min(W, int(math.ceil(inner_x1 * W)))
@@ -846,8 +949,16 @@ def _choose_balloon_box(
                 # Bounded panel: prefer the upper manga speech-balloon band of the panel.
                 rel_y = np.clip((y0_g - py0) / ph, 0.0, 1.0)
                 cost = cost + rel_y * 2.2
-        else:
+        elif has_orig_box:
             cost = cost + np.hypot(cx_g - orig_cx, cy_g - orig_cy) * 1.4
+        else:
+            # Narration / off-screen / unlocated speaker without an LLM box:
+            # prefer clean upper margins and corners over floating dead-center,
+            # while pen_field * 3.8 picks whichever corner is clearest of silhouettes.
+            rel_y = np.clip((y0_g - py0) / ph, 0.0, 1.0)
+            rel_x = np.clip((cx_g - px0) / pw, 0.0, 1.0)
+            center_bias = 0.5 - np.abs(rel_x - 0.5)
+            cost = cost + rel_y * 1.5 + center_bias * 0.8
 
         # Preserve top-to-bottom reading order for multi-balloon bounded panels.
         if prev_balloon_center is not None and not is_fullpage_free:
@@ -1031,14 +1142,47 @@ def _resolve_panel_character_item_indices(
     return speaker_item_idx, panel_indices
 
 
+def _resolve_panel_object_channel_indices(
+    items: Sequence[Any],
+    text_orig_idx: int,
+    panel_shape: str,
+    obj_item_indices: Sequence[int],
+) -> list[int]:
+    """Return object channel indices belonging to the same panel group as ``text_orig_idx``."""
+    if not obj_item_indices:
+        return []
+    if panel_shape == "unstructured":
+        return list(range(len(obj_item_indices)))
+    has_panel_headers = any(_is_panel_boundary_item(it) for it in items)
+    if not has_panel_headers:
+        return list(range(len(obj_item_indices)))
+    start = 0
+    for idx in range(min(text_orig_idx, len(items)) - 1, -1, -1):
+        if _is_panel_boundary_item(items[idx]):
+            start = idx + 1
+            break
+    end = len(items)
+    for idx in range(min(text_orig_idx, len(items)), len(items)):
+        if _is_panel_boundary_item(items[idx]):
+            end = idx
+            break
+    matched = [
+        ch_idx for ch_idx, item_idx in enumerate(obj_item_indices)
+        if start <= int(item_idx) < end
+    ]
+    return matched
+
+
 def plan_balloons_from_silhouettes(
     layout: dict,
     dialogue_meta: Sequence[dict],
-    weights_chw: torch.Tensor,
+    weights_chw: Optional[torch.Tensor],
     char_names: Sequence[str],
     *,
     occ_weights_mhw: Optional[torch.Tensor] = None,
     occ_item_indices: Optional[Sequence[int]] = None,
+    obj_weights_khw: Optional[torch.Tensor] = None,
+    obj_item_indices: Optional[Sequence[int]] = None,
 ) -> tuple[dict, dict[int, int], list[dict]]:
     """Place balloons and rewrite tails from 1-step attention silhouettes.
 
@@ -1059,7 +1203,29 @@ def plan_balloons_from_silhouettes(
     except (TypeError, ValueError):
         img_w, img_h = 1024.0, 1024.0
 
-    weights_np = weights_chw.detach().to(device="cpu", dtype=torch.float32).numpy()
+    has_obj_weights = (
+        obj_weights_khw is not None
+        and torch.is_tensor(obj_weights_khw)
+        and obj_weights_khw.ndim == 3
+        and obj_weights_khw.shape[0] > 0
+        and obj_weights_khw.shape[1] > 0
+        and obj_weights_khw.shape[2] > 0
+    )
+    obj_weights_all_np = (
+        obj_weights_khw.detach().to(device="cpu", dtype=torch.float32).numpy()
+        if has_obj_weights else None
+    )
+    obj_indices_list = [int(v) for v in (obj_item_indices or ())] if has_obj_weights else []
+
+    if weights_chw is not None and torch.is_tensor(weights_chw) and weights_chw.ndim == 3 and weights_chw.shape[1] > 0 and weights_chw.shape[2] > 0:
+        weights_np = weights_chw.detach().to(device="cpu", dtype=torch.float32).numpy()
+    elif obj_weights_all_np is not None:
+        weights_np = np.zeros((0, obj_weights_all_np.shape[1], obj_weights_all_np.shape[2]), dtype=np.float32)
+    else:
+        lat_h = max(8, int(round(img_h / 16.0)))
+        lat_w = max(8, int(round(img_w / 16.0)))
+        weights_np = np.zeros((0, lat_h, lat_w), dtype=np.float32)
+
     use_occurrences = (
         occ_weights_mhw is not None
         and torch.is_tensor(occ_weights_mhw)
@@ -1126,9 +1292,6 @@ def plan_balloons_from_silhouettes(
             raw_b = meta.get("balloon_bbox")
             if isinstance(raw_b, (list, tuple)) and len(raw_b) == 4:
                 orig_box = [float(v) for v in raw_b]
-        if orig_box is None:
-            updated_text_items.append(item)
-            continue
 
         raw_pbox = meta.get("panel_bbox")
         panel_bbox = (
@@ -1189,12 +1352,26 @@ def plan_balloons_from_silhouettes(
             active_speaker_key = spk_item_idx
             if spk_item_idx is not None and spk_item_idx in char_visuals_by_idx:
                 speaker_visual = char_visuals_by_idx[spk_item_idx]
-        else:
+        elif weights_np.shape[0] > 0:
             panel_chars = _locate_panel_characters(
                 weights_np, char_names, panel_bbox, excluded_boxes, visible_names,
             )
+        else:
+            panel_chars = {}
 
-        if wants_tail and (active_speaker_key is None or active_speaker_key not in panel_chars):
+        panel_obj_weights_np = None
+        if obj_weights_all_np is not None:
+            if obj_indices_list and len(obj_indices_list) == obj_weights_all_np.shape[0]:
+                ch_indices = _resolve_panel_object_channel_indices(
+                    items, orig_idx, panel_shape, obj_indices_list,
+                )
+                if ch_indices:
+                    panel_obj_weights_np = obj_weights_all_np[ch_indices]
+            else:
+                panel_obj_weights_np = obj_weights_all_np
+
+        speaker_located = active_speaker_key is not None and active_speaker_key in panel_chars
+        if wants_tail and not speaker_located and orig_box is not None:
             prior_boxes.append(orig_box)
             updated_text_items.append(item)
             debug_summary.append({
@@ -1204,6 +1381,7 @@ def plan_balloons_from_silhouettes(
             })
             continue
 
+        effective_wants_tail = wants_tail and speaker_located
         new_box = _choose_balloon_box(
             weights_np=active_weights_np,
             panel_bbox=panel_bbox,
@@ -1212,10 +1390,12 @@ def plan_balloons_from_silhouettes(
             placed_boxes=prior_boxes,
             orig_box=orig_box,
             panel_chars=panel_chars,
-            speaker_key=active_speaker_key,
-            wants_tail=wants_tail,
+            speaker_key=active_speaker_key if speaker_located else None,
+            wants_tail=effective_wants_tail,
             prev_balloon_center=prev_center,
             balloon_text=str(item.get("text") or ""),
+            balloon=balloon,
+            obj_weights_np=panel_obj_weights_np,
             img_w=img_w,
             img_h=img_h,
         )
@@ -1226,7 +1406,7 @@ def plan_balloons_from_silhouettes(
 
         tail_dir = "none"
         rel_pos = ""
-        if wants_tail and active_speaker_key in panel_chars:
+        if effective_wants_tail:
             spk = panel_chars[active_speaker_key]
             tail_dir = _compute_tail_direction(
                 new_box,
@@ -1249,7 +1429,7 @@ def plan_balloons_from_silhouettes(
             "orig_source_index": orig_idx,
             "speaker": speaker,
             "speaker_item_index": active_speaker_key if isinstance(active_speaker_key, int) else None,
-            "orig_box": [round(v, 3) for v in orig_box],
+            "orig_box": [round(v, 3) for v in orig_box] if orig_box is not None else None,
             "new_box": [round(v, 3) for v in new_box],
             "tail_dir": tail_dir,
             "rel_pos": rel_pos,
@@ -1292,17 +1472,20 @@ def encode_moss_layout_conditioning(
     routing: str = "attention",
     sequential_offload: bool = False,
     orig_char_item_indices: Optional[dict[int, int]] = None,
+    orig_object_item_indices: Optional[dict[int, int]] = None,
     orig_source_indices: Optional[dict[int, int]] = None,
     scout_context: Optional[dict] = None,
     capture_prefix_for_layout: Optional[dict] = None,
     prefix_cache: Optional[dict] = None,
 ):
-    """Encode ``layout`` with Qwen3.5 CLIP and attach character/text attention token spans."""
+    """Encode ``layout`` with Qwen3.5 CLIP and attach character/object/text attention token spans."""
     from .soya_model_memory import model_phase
     from .soya_moss_attention_routing import (
         MOSS_CHAR_TOKENS_META_KEY,
+        MOSS_OBJECT_TOKENS_META_KEY,
         MOSS_TEXT_TOKENS_META_KEY,
         extract_moss_character_tokens,
+        extract_moss_object_tokens,
         extract_moss_text_tokens,
     )
     from .soya_moss_prefix_cache import (
@@ -1345,6 +1528,16 @@ def encode_moss_layout_conditioning(
             )
             if routing == "attention" else None
         )
+        object_token_info = (
+            extract_moss_object_tokens(
+                clip,
+                moss_text,
+                layout,
+                tokens_dict=tokens,
+                orig_object_item_indices=orig_object_item_indices,
+            )
+            if routing == "attention" else None
+        )
         text_token_info = extract_moss_text_tokens(
             clip,
             moss_text,
@@ -1352,10 +1545,12 @@ def encode_moss_layout_conditioning(
             tokens_dict=tokens,
             orig_source_indices=orig_source_indices,
         )
-        if token_info is not None or text_token_info is not None or scout_context is not None:
+        if token_info is not None or object_token_info is not None or text_token_info is not None or scout_context is not None:
             meta = dict(cond[0][1])
             if token_info is not None:
                 meta[MOSS_CHAR_TOKENS_META_KEY] = token_info
+            if object_token_info is not None:
+                meta[MOSS_OBJECT_TOKENS_META_KEY] = object_token_info
             if text_token_info is not None:
                 meta[MOSS_TEXT_TOKENS_META_KEY] = text_token_info
             if scout_context is not None:
@@ -1374,17 +1569,18 @@ def run_attention_scout(
     steps: int,
     scheduler: str,
     scout_token_info: Optional[dict],
+    scout_object_token_info: Optional[dict] = None,
     sequential_offload: bool = False,
     auto_guard: bool = True,
 ) -> dict[str, Any]:
     """Run a single conditional-only early-exit Step-0 forward pass to probe silhouettes.
 
     Skips uncond CFG (cfg=1.0), skips VAE decode, skips face tracking, keeps
-    SnapRef/Spatial LoRA in Step-0 warmup, records per-occurrence silhouettes,
-    and bypasses DiT layers after ``SCOUT_STOP_LAYER`` while keeping ComfyUI's
-    prefetch/malloc scopes balanced.
+    SnapRef/Spatial LoRA in Step-0 warmup, records per-occurrence character and
+    standalone-object silhouettes, and bypasses DiT layers after
+    ``SCOUT_STOP_LAYER`` while keeping ComfyUI's prefetch/malloc scopes balanced.
     """
-    if scout_token_info is None or model is None:
+    if (scout_token_info is None and scout_object_token_info is None) or model is None:
         return {}
 
     import comfy.sample
@@ -1396,6 +1592,7 @@ def run_attention_scout(
     scout_model = patch_moss_attention_router(
         model.clone(),
         scout_token_info,
+        object_token_info=scout_object_token_info,
         text_token_info=None,
         steps=max(2, int(steps or 5)),
         cached_masks=None,
@@ -1450,16 +1647,20 @@ def run_attention_scout(
     exported = scout_sink.get("exported") if isinstance(scout_sink.get("exported"), dict) else {}
     weights = exported.get("weights_chw")
     occ_weights = exported.get("occ_weights_mhw")
+    obj_weights = exported.get("obj_weights_khw")
     char_names = list(exported.get("char_names") or [])
     occ_item_indices = list(exported.get("occ_item_indices") or [])
+    obj_names = list(exported.get("obj_names") or [])
+    obj_item_indices = list(exported.get("obj_item_indices") or [])
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     log.info(
-        "[MOSS:SCOUT] 1-step early-exit (layers 0..%d/%d) finished in %.1fms: chars=%s occ_items=%s weights=%s",
+        "[MOSS:SCOUT] 1-step early-exit (layers 0..%d/%d) finished in %.1fms: chars=%s occ_items=%s objs=%s weights=%s",
         SCOUT_STOP_LAYER,
         num_layers - 1,
         elapsed_ms,
         char_names,
         occ_item_indices,
+        obj_names,
         tuple(occ_weights.shape) if torch.is_tensor(occ_weights) else (tuple(weights.shape) if torch.is_tensor(weights) else None),
     )
     return {
@@ -1467,4 +1668,7 @@ def run_attention_scout(
         "char_names": char_names,
         "occ_weights_mhw": occ_weights,
         "occ_item_indices": occ_item_indices,
+        "obj_weights_khw": obj_weights,
+        "obj_names": obj_names,
+        "obj_item_indices": obj_item_indices,
     }
