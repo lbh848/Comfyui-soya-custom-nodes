@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import atexit
+import base64
 from dataclasses import dataclass
+import io
 import json
 import logging
 import os
@@ -32,6 +34,20 @@ class MagnitudeLaunchKey:
     port: int
     model_dir: str
     gpu_device: int
+
+
+def _estimate_qwen_image_tokens(encoded_b64: str) -> int:
+    """Compute Qwen3/4-VL visual tokens (32px stride, clamped [64, 4096], +4 marker margin)."""
+    try:
+        from PIL import Image
+        raw = base64.b64decode(encoded_b64)
+        with Image.open(io.BytesIO(raw)) as image:
+            width, height = image.size
+    except Exception:
+        return 1028
+    patches = max(1, round(width / 32)) * max(1, round(height / 32))
+    patches = max(64, min(4096, patches))
+    return patches + 4
 
 
 def _comfy_root() -> Path:
@@ -299,6 +315,8 @@ class MagnitudeRuntimeManager:
         self._instance_id: str | None = None
         self._model_config_applied: tuple[str, str, int | None] | None = None
         self._effective_context_size: int | None = None
+        self._context_rung_cache: dict[tuple[str, int], int | None] = {}
+        self._applied_request_key: tuple[str, str, int] | None = None
         self._live = LiveGenerationRegistry()
         self._handoff_registered = False
         atexit.register(self._atexit_shutdown)
@@ -380,6 +398,8 @@ class MagnitudeRuntimeManager:
         self._instance_id = None
         self._model_config_applied = None
         self._effective_context_size = None
+        self._context_rung_cache.clear()
+        self._applied_request_key = None
         if proc is not None:
             try:
                 if proc.poll() is None:
@@ -578,6 +598,9 @@ class MagnitudeRuntimeManager:
             )
 
     def _select_context_rung_locked(self, model_id: str, requested_tokens: int) -> int | None:
+        cache_key = (model_id, int(requested_tokens))
+        if cache_key in self._context_rung_cache:
+            return self._context_rung_cache[cache_key]
         try:
             _, payload = self._http_json(
                 "POST",
@@ -603,10 +626,13 @@ class MagnitudeRuntimeManager:
         pool = fitting or all_rungs
         if not pool:
             return None
+        chosen = pool[-1]
         for tokens in pool:
             if tokens >= requested_tokens:
-                return tokens
-        return pool[-1]
+                chosen = tokens
+                break
+        self._context_rung_cache[cache_key] = chosen
+        return chosen
 
     def _discover_model_locked(self, model_dir: Path, target_hint: str, drafter_filename: str,
                                context_size: int) -> tuple[str, int]:
@@ -673,6 +699,7 @@ class MagnitudeRuntimeManager:
             self._model_config_applied = config_key
             self._effective_context_size = chosen_rung
         self._model_id = model_id
+        self._applied_request_key = (str(model_dir), drafter_str, int(context_size))
         effective_context = min(int(context_size), chosen_rung) if chosen_rung is not None else int(context_size)
         return model_id, effective_context
 
@@ -707,6 +734,10 @@ class MagnitudeRuntimeManager:
         # Free other local LLMs (e.g. llama-server) and ComfyUI GPU/RAM models before allocating.
         prepare_for_local_llm("magnitude")
 
+        drafter_path = (model_dir / drafter_filename).resolve() if drafter_filename else None
+        drafter_str = str(drafter_path) if drafter_path is not None and drafter_path.is_file() else ""
+        request_key = (str(model_dir), drafter_str, int(context_size))
+
         key = MagnitudeLaunchKey(
             binary_path=str(binary),
             port=int(port),
@@ -716,9 +747,14 @@ class MagnitudeRuntimeManager:
         with self._lock:
             if not self._is_alive() or self._launch_key != key:
                 self._start_server_locked(key)
-            model_id, effective_context = self._discover_model_locked(
-                model_dir, target_filename, drafter_filename, int(context_size)
-            )
+            if self._model_id and self._applied_request_key == request_key:
+                model_id = self._model_id
+                chosen_rung = self._effective_context_size
+                effective_context = min(int(context_size), chosen_rung) if chosen_rung is not None else int(context_size)
+            else:
+                model_id, effective_context = self._discover_model_locked(
+                    model_dir, target_filename, drafter_filename, int(context_size)
+                )
             _, instance = self._http_json(
                 "POST",
                 "/api/v1/instances",
@@ -736,16 +772,13 @@ class MagnitudeRuntimeManager:
 
     def count_tokens(self, *, base_url: str, model_id: str, prompt: str,
                      images: list[tuple[str, str]]) -> int:
-        content: list[dict[str, Any]] = []
-        for media_type, encoded in images:
-            content.append({
-                "type": "image",
-                "source": {"type": "base64", "media_type": media_type, "data": encoded},
-            })
-        content.append({"type": "text", "text": prompt})
+        # Magnitude's /anthropic/v1/messages/count_tokens rejects image blocks
+        # ("model does not support this media") even when /v1/chat/completions
+        # has the mmproj vision projector loaded. Count text with the exact
+        # tokenizer endpoint and add Qwen4-VL's visual patch token count.
         body = {
             "model": model_id,
-            "messages": [{"role": "user", "content": content}],
+            "messages": [{"role": "user", "content": prompt}],
         }
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
@@ -763,7 +796,8 @@ class MagnitudeRuntimeManager:
         count = payload.get("input_tokens")
         if not isinstance(count, int) or isinstance(count, bool):
             raise RuntimeError("Magnitude 입력 토큰 수를 확인하지 못했습니다.")
-        return count
+        image_tokens = sum(_estimate_qwen_image_tokens(encoded) for _, encoded in images)
+        return count + image_tokens
 
     def stream_chat_completion(
         self,
