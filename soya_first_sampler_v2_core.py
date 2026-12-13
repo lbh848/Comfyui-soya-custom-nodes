@@ -817,7 +817,14 @@ class SoyaFirstSampler_mdsoya:
                 from .soya_snapref import DEFAULT_STYLE_MODEL, SnapRef, resolve_snapref_model_path
                 if vae is None:
                     raise ValueError("SnapRef 참조 이미지 인코딩에 VAE 연결이 필요합니다")
-                two_characters = bool(snapref_two_characters) and not payload["enable"] and bool(images)
+                ref_slots = [imgs for imgs in images.values() if imgs]
+                total_ref_count = sum(len(imgs) if isinstance(imgs, list) else 1 for imgs in ref_slots)
+                two_characters = (
+                    bool(snapref_two_characters)
+                    and not payload["enable"]
+                    and len(images) == 1
+                    and total_ref_count == 2
+                )
                 model_path = resolve_snapref_model_path(
                     _resolve_lora_path,
                     snapref_model,

@@ -87,13 +87,15 @@ def prepare_hires_model(model, clip, vae, positive, image, *, multi, masks,
         raise ValueError("ANIMA HF regional LoRA/reference processing requires CLIP")
     if not multi["enable"]:
         # The first sampler already applied the solo character's global LoRA.
-        if bool((settings or {}).get("two_characters", False)) and images and len(images) > 1:
+        use_duo = bool((settings or {}).get("two_characters", False)) and bool(images) and len(images) > 1
+        if use_duo:
             combined = [imgs[0] for imgs in list(images.values())[:2] if imgs]
             char_images = {1: combined} if combined else {}
+            use_duo = len(combined) > 1
         else:
             char_images = {1: next(iter(images.values()))} if images else {}
         reference = _snapref(model, clip, vae, char_images, settings, style_images, style_settings,
-                             allow_two_characters=True)
+                             allow_two_characters=use_duo)
         if reference is None:
             return model
         return apply_spatial_loras(model, [], [torch.ones(1, *image.shape[1:3])],
@@ -133,14 +135,26 @@ def prepare_detailer_model(model, clip, vae, positive, mask, name, images, setti
 def prepare_hand_model(model, vae, positive, mask, crop, image_size, *, clip, masks, names, images, settings,
                        style_images=None, style_settings=None):
     x1, y1, x2, y2 = crop
+    if not masks:
+        use_duo = bool((settings or {}).get("two_characters", False)) and bool(images) and len(images) > 1
+        if use_duo:
+            combined = [images[name][0] for name in names if name in images and images[name]][:2]
+            references = {1: combined} if combined and torch.any(mask > 0) else {}
+            use_duo = len(combined) > 1 and bool(references)
+        else:
+            first_name = next((name for name in names if name in images and images[name]), None)
+            references = {1: images[first_name]} if first_name is not None and torch.any(mask > 0) else {}
+        regions = [mask] if (references or style_images) else []
+        reference = _snapref(model, clip, vae, references, settings, style_images, style_settings,
+                             allow_two_characters=use_duo)
+        if reference is None:
+            return model
+        return apply_spatial_loras(model, [], regions, [positive], positive, snapref=reference)
     regions, references = [], {}
     for index, name in enumerate(names):
-        if masks:
-            full = F.interpolate(masks[index].unsqueeze(1), size=image_size, mode="bilinear", align_corners=False)
-            cropped = full[:, :, y1:y2, x1:x2]
-            region = F.interpolate(cropped, size=mask.shape[-2:], mode="bilinear", align_corners=False)[:, 0] * mask
-        else:
-            region = mask
+        full = F.interpolate(masks[index].unsqueeze(1), size=image_size, mode="bilinear", align_corners=False)
+        cropped = full[:, :, y1:y2, x1:x2]
+        region = F.interpolate(cropped, size=mask.shape[-2:], mode="bilinear", align_corners=False)[:, 0] * mask
         regions.append(region)
         if name in images and torch.any(region > 0):
             references[index + 1] = images[name]
