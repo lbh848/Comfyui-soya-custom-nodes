@@ -1,0 +1,1081 @@
+"""Managed local Strata inference runtime with unified VRAM/RAM handoff."""
+
+from __future__ import annotations
+
+import atexit
+import base64
+import ctypes
+from dataclasses import dataclass
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import threading
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+import uuid
+
+from .soya_vram_handoff import prepare_for_local_llm, register_local_llm_handoff
+
+LOGGER = logging.getLogger(__name__)
+LIVE_EVENT = "soya.local_llm.generation"
+_MAX_PREVIEW_BYTES = 64 * 1024
+_EMIT_INTERVAL_SECONDS = 0.125
+_LIVE_ROUTES_MARKER = "__soya_local_llm_live_routes__"
+_PREPARED_SUBDIR = ".strata-prepared"
+_PREPARED_SCHEMA_VERSION = 1
+
+
+@dataclass(frozen=True)
+class StrataLaunchKey:
+    runtime_dir: str
+    port: int
+    model_dir: str
+    shard1_filename: str
+    shard2_filename: str
+    mmproj_filename: str
+    context_size: int
+    gpu_device: int
+
+
+def _estimate_qwen_image_tokens(encoded_b64: str) -> int:
+    """Compute Qwen3/4-VL visual tokens (32px stride, clamped [64, 4096], +4 marker margin)."""
+    try:
+        from PIL import Image
+        raw = base64.b64decode(encoded_b64)
+        with Image.open(io.BytesIO(raw)) as image:
+            width, height = image.size
+    except Exception:
+        return 1028
+    patches = max(1, round(width / 32)) * max(1, round(height / 32))
+    patches = max(64, min(4096, patches))
+    return patches + 4
+
+
+def _comfy_root() -> Path:
+    try:
+        import folder_paths
+        base = getattr(folder_paths, "base_path", None)
+        if base:
+            return Path(base).resolve()
+    except Exception:
+        pass
+    return Path(__file__).resolve().parents[2]
+
+
+def _resolve_under_comfy(raw_path: str) -> Path:
+    candidate = Path(str(raw_path).strip())
+    if candidate.is_absolute():
+        return candidate.resolve()
+    return (_comfy_root() / candidate).resolve()
+
+
+def _write_json_no_bom(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _utf8_tail(data: bytes, max_bytes: int = _MAX_PREVIEW_BYTES) -> tuple[str, int]:
+    total = len(data)
+    if total <= max_bytes:
+        return data.decode("utf-8", errors="replace"), total
+    sliced = data[total - max_bytes:]
+    start = 0
+    while start < len(sliced) and (sliced[start] & 0xC0) == 0x80:
+        start += 1
+    return sliced[start:].decode("utf-8", errors="replace"), total
+
+
+def _prompt_context(extra_pnginfo: Any) -> tuple[str | None, str | None]:
+    prompt_id = None
+    client_id = None
+    try:
+        from server import PromptServer
+        prompt_server = getattr(PromptServer, "instance", None)
+        if prompt_server is not None:
+            prompt_id = getattr(prompt_server, "last_prompt_id", None)
+            client_id = getattr(prompt_server, "client_id", None)
+    except Exception:
+        pass
+    if isinstance(extra_pnginfo, dict):
+        if not prompt_id and isinstance(extra_pnginfo.get("prompt_id"), str):
+            prompt_id = extra_pnginfo["prompt_id"]
+    return prompt_id, client_id
+
+
+def _send_live_event(snapshot: dict[str, Any], client_id: str | None) -> None:
+    try:
+        from server import PromptServer
+        prompt_server = getattr(PromptServer, "instance", None)
+        if prompt_server is not None:
+            prompt_server.send_sync(LIVE_EVENT, snapshot, sid=client_id)
+    except Exception as exc:
+        LOGGER.debug("[SOYA Strata] Live WS emit failed: %s", exc)
+
+
+def _detect_gpu_info(gpu_device: int) -> tuple[str, float]:
+    """Return (gpu_name, total_vram_gib) for the target GPU."""
+    try:
+        completed = subprocess.run(
+            [
+                "nvidia-smi",
+                f"--id={int(gpu_device)}",
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if completed.returncode == 0 and completed.stdout.strip():
+            line = completed.stdout.strip().splitlines()[0]
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) >= 2:
+                return parts[0], float(parts[1]) / 1024.0
+    except Exception:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available() and int(gpu_device) < torch.cuda.device_count():
+            props = torch.cuda.get_device_properties(int(gpu_device))
+            return str(props.name), float(props.total_memory) / float(1 << 30)
+    except Exception:
+        pass
+    return "NVIDIA GPU", 16.0
+
+
+def _detect_total_ram_gib() -> float:
+    """Return total physical system RAM in GiB."""
+    if os.name == "nt":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return float(status.ullTotalPhys) / float(1 << 30)
+        except Exception:
+            pass
+    try:
+        import psutil
+        return float(psutil.virtual_memory().total) / float(1 << 30)
+    except Exception:
+        return 32.0
+
+
+def _vision_threads() -> int:
+    logical = os.cpu_count() or 8
+    return max(2, min(8, logical // 2))
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """Terminate a Strata server and any spawned engine/vision child processes."""
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        except Exception:
+            pass
+    else:
+        try:
+            proc.wait(timeout=1)
+        except Exception:
+            pass
+
+
+class LiveGenerationSession:
+    """Tracks one streaming generation and publishes bounded snapshots."""
+
+    def __init__(self, *, prompt_id: str | None, node_id: str, client_id: str | None):
+        self.execution_id = str(uuid.uuid4())
+        self.prompt_id = prompt_id
+        self.node_id = str(node_id)
+        self.client_id = client_id
+        self.started_at_ms = int(time.time() * 1000)
+        self.sequence = -1
+        self.phase = "starting"
+        self.terminal = False
+        self.thinking = bytearray()
+        self.response = bytearray()
+        self.usage: dict[str, Any] | None = None
+        self.finish_reason: str | None = None
+        self.cancelled = threading.Event()
+        self._cancel_cb = None
+        self._last_emit = 0.0
+        self._lock = threading.Lock()
+
+    def set_cancel_callback(self, callback) -> None:
+        with self._lock:
+            self._cancel_cb = callback
+            already = self.cancelled.is_set()
+        if already and callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def request_cancel(self) -> bool:
+        with self._lock:
+            if self.terminal:
+                return False
+            self.cancelled.set()
+            cb = self._cancel_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+        return True
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            thinking_text, thinking_total = _utf8_tail(bytes(self.thinking))
+            response_text, response_total = _utf8_tail(bytes(self.response))
+            data: dict[str, Any] = {
+                "execution_id": self.execution_id,
+                "prompt_id": self.prompt_id,
+                "node_id": self.node_id,
+                "sequence": self.sequence,
+                "phase": self.phase,
+                "terminal": self.terminal,
+                "started_at_ms": self.started_at_ms,
+                "thinking": {"text": thinking_text, "total_bytes": thinking_total},
+                "response": {"text": response_text, "total_bytes": response_total},
+            }
+            if self.usage is not None:
+                data["usage"] = dict(self.usage)
+            if self.finish_reason:
+                data["finish_reason"] = self.finish_reason
+            return data
+
+    def emit(self, *, phase: str | None = None, thinking_delta: str = "", response_delta: str = "",
+             usage: dict[str, Any] | None = None, finish_reason: str | None = None,
+             terminal: bool = False, force: bool = False) -> None:
+        should_send = False
+        snap = None
+        with self._lock:
+            if phase is not None:
+                self.phase = phase
+            if thinking_delta:
+                self.thinking.extend(thinking_delta.encode("utf-8"))
+            if response_delta:
+                self.response.extend(response_delta.encode("utf-8"))
+            if usage is not None:
+                self.usage = dict(usage)
+            if finish_reason is not None:
+                self.finish_reason = finish_reason
+            if terminal:
+                self.terminal = True
+            now = time.monotonic()
+            if force or terminal or (now - self._last_emit) >= _EMIT_INTERVAL_SECONDS:
+                self.sequence += 1
+                self._last_emit = now
+                should_send = True
+                thinking_text, thinking_total = _utf8_tail(bytes(self.thinking))
+                response_text, response_total = _utf8_tail(bytes(self.response))
+                snap = {
+                    "execution_id": self.execution_id,
+                    "prompt_id": self.prompt_id,
+                    "node_id": self.node_id,
+                    "sequence": self.sequence,
+                    "phase": self.phase,
+                    "terminal": self.terminal,
+                    "started_at_ms": self.started_at_ms,
+                    "thinking": {"text": thinking_text, "total_bytes": thinking_total},
+                    "response": {"text": response_text, "total_bytes": response_total},
+                }
+                if self.usage is not None:
+                    snap["usage"] = dict(self.usage)
+                if self.finish_reason:
+                    snap["finish_reason"] = self.finish_reason
+        if should_send and snap is not None:
+            _send_live_event(snap, self.client_id)
+
+
+class LiveGenerationRegistry:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._sessions: dict[str, LiveGenerationSession] = {}
+
+    def start(self, *, prompt_id: str | None, node_id: str, client_id: str | None) -> LiveGenerationSession:
+        session = LiveGenerationSession(prompt_id=prompt_id, node_id=node_id, client_id=client_id)
+        with self._lock:
+            self._sessions[session.execution_id] = session
+        session.emit(phase="starting", force=True)
+        return session
+
+    def finish(self, session: LiveGenerationSession) -> None:
+        with self._lock:
+            self._sessions.pop(session.execution_id, None)
+
+    def active_snapshots(self, client_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            sessions = list(self._sessions.values())
+        return [
+            session.snapshot()
+            for session in sessions
+            if not client_id or not session.client_id or session.client_id == client_id
+        ]
+
+    def cancel(self, *, execution_id: str | None = None, prompt_id: str | None = None) -> bool:
+        with self._lock:
+            sessions = list(self._sessions.values())
+        matched = False
+        for session in sessions:
+            if execution_id and session.execution_id == execution_id:
+                matched = session.request_cancel() or matched
+            elif not execution_id and prompt_id and session.prompt_id == prompt_id:
+                matched = session.request_cancel() or matched
+        return matched
+
+    def cancel_all(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            session.request_cancel()
+
+
+def _install_live_routes(registry: LiveGenerationRegistry) -> None:
+    try:
+        from aiohttp import web
+        from server import PromptServer
+    except Exception:
+        return
+    prompt_server = getattr(PromptServer, "instance", None)
+    if prompt_server is None:
+        return
+    routes = getattr(prompt_server, "routes", None)
+    if routes is None or getattr(prompt_server, _LIVE_ROUTES_MARKER, False):
+        return
+
+    @routes.get("/soya/local_llm/generation/active")
+    async def soya_local_llm_active(request):
+        client_id = request.query.get("client_id")
+        return web.json_response({"executions": registry.active_snapshots(client_id)})
+
+    @routes.post("/soya/local_llm/generation/cancel")
+    async def soya_local_llm_cancel(request):
+        execution_id = None
+        prompt_id = None
+        try:
+            payload = await request.json()
+            if isinstance(payload, dict):
+                execution_id = payload.get("execution_id")
+                prompt_id = payload.get("prompt_id")
+        except Exception:
+            pass
+        cancelled = registry.cancel(execution_id=execution_id, prompt_id=prompt_id)
+        return web.json_response({"cancelled": cancelled}, status=200 if cancelled else 404)
+
+    setattr(prompt_server, _LIVE_ROUTES_MARKER, True)
+
+
+class StrataRuntimeManager:
+    """Owns the isolated Strata serve.server subprocess and its resident Qwen4 engine."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._generation_lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._log_handle = None
+        self._launch_key: StrataLaunchKey | None = None
+        self._base_url: str | None = None
+        self._model_id: str = "qwen4-35b-a3b"
+        self._live = LiveGenerationRegistry()
+        self._handoff_registered = False
+        atexit.register(self._atexit_shutdown)
+
+    @property
+    def live(self) -> LiveGenerationRegistry:
+        return self._live
+
+    def _atexit_shutdown(self) -> None:
+        try:
+            self.release(source="atexit", stop_server=True)
+        except Exception:
+            pass
+
+    def _ensure_handoff_registered(self) -> None:
+        if not self._handoff_registered:
+            register_local_llm_handoff("strata", self.release)
+            _install_live_routes(self._live)
+            self._handoff_registered = True
+
+    def _http_json(self, method: str, path: str, body: dict[str, Any] | None = None,
+                   *, timeout: float = 30.0) -> tuple[int, Any]:
+        if not self._base_url:
+            raise RuntimeError("Strata runtime is not started.")
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        headers = {"Accept": "application/json"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(self._base_url + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read()
+                if not raw:
+                    return response.status, None
+                return response.status, json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:800]
+            raise RuntimeError(f"Strata API {method} {path} failed (HTTP {exc.code}): {detail}") from None
+
+    def _is_alive(self) -> bool:
+        if self._proc is None or self._proc.poll() is not None or not self._base_url:
+            return False
+        try:
+            status, payload = self._http_json("GET", "/v1/models", timeout=2.0)
+            return status == 200 and isinstance(payload, dict) and bool(payload.get("data"))
+        except Exception:
+            return False
+
+    def _stop_server_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._base_url = None
+        self._launch_key = None
+        if proc is not None:
+            _terminate_process_tree(proc)
+        if self._log_handle is not None:
+            try:
+                self._log_handle.close()
+            except Exception:
+                pass
+            self._log_handle = None
+
+    def release(self, *, source: str = "release", stop_server: bool = False) -> str:
+        """Stop the resident Strata engine so 100% of GPU VRAM and system RAM are returned."""
+        del stop_server
+        self._live.cancel_all()
+        with self._lock:
+            had_server = self._proc is not None and self._proc.poll() is None
+            if not had_server:
+                self._stop_server_locked()
+                return "idle"
+            self._stop_server_locked()
+            LOGGER.info("[SOYA Strata] Memory handoff (%s): released", source)
+            return "released"
+
+    def _ensure_prepared_model_locked(
+        self,
+        *,
+        control_dir: Path,
+        model_dir: Path,
+        shard1: Path,
+    ) -> dict[str, Path]:
+        """Prepare Strata trunk40, metadata pack, in-file MTP blk.40, and expert profile once."""
+        prepared = model_dir / _PREPARED_SUBDIR
+        stamp_path = prepared / "prepared.json"
+        trunk = prepared / "trunk40.gguf"
+        pack = prepared / "pack"
+        mtp_rt = prepared / "mtp-rt-blk40"
+        profile = prepared / "expert-profile.bin"
+
+        stat = shard1.stat()
+        expected_stamp = {
+            "schema_version": _PREPARED_SCHEMA_VERSION,
+            "shard1_name": shard1.name,
+            "shard1_size": int(stat.st_size),
+            "shard1_mtime_ns": int(stat.st_mtime_ns),
+        }
+        if stamp_path.is_file():
+            try:
+                existing = json.loads(stamp_path.read_text(encoding="utf-8"))
+                if (
+                    existing == expected_stamp
+                    and trunk.is_file()
+                    and (pack / "index.txt").is_file()
+                    and (pack / "tokenizer" / "vocab.json").is_file()
+                    and profile.is_file()
+                ):
+                    return {
+                        "dir": prepared,
+                        "trunk": trunk,
+                        "pack": pack,
+                        "mtp_rt": mtp_rt if (mtp_rt / "dense.bin").is_file() else Path(""),
+                        "profile": profile,
+                    }
+            except Exception:
+                pass
+
+        py_exe = control_dir / "python" / ("python.exe" if os.name == "nt" else "python3")
+        if not py_exe.is_file():
+            raise RuntimeError(
+                f"Strata Python 런타임을 찾을 수 없습니다: {py_exe}. "
+                "워크플로우 관리에서 Qwen4 35B-A3B (Strata) 워크플로우를 먼저 설치하세요."
+            )
+
+        LOGGER.info("[SOYA Strata] Preparing Qwen4 GGUF pack for Strata (one-time): %s", shard1.name)
+        if prepared.exists():
+            shutil.rmtree(prepared, ignore_errors=True)
+        prepared.mkdir(parents=True, exist_ok=True)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(control_dir)
+
+        def run_tool(label: str, cmd: list[str], *, required: bool = True) -> bool:
+            completed = subprocess.run(
+                cmd,
+                cwd=str(control_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=900,
+                check=False,
+                creationflags=flags,
+            )
+            if completed.returncode != 0:
+                tail = (completed.stderr or completed.stdout or "").strip()[-800:]
+                if required:
+                    raise RuntimeError(f"Strata 모델 변환({label}) 실패 (exit {completed.returncode}): {tail}")
+                LOGGER.warning("[SOYA Strata] Optional step %s skipped (exit %s): %s", label, completed.returncode, tail)
+                return False
+            return True
+
+        run_tool(
+            "trunk40",
+            [str(py_exe), str(control_dir / "tools" / "qwen4_split_gguf.py"), "--gguf", str(shard1), "--out", str(trunk)],
+        )
+        run_tool(
+            "iq_pack",
+            [str(py_exe), str(control_dir / "tools" / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"],
+        )
+        mtp_ok = run_tool(
+            "mtp_rt",
+            [str(py_exe), str(control_dir / "tools" / "qwen4_mtp_rt.py"), "--gguf", str(shard1), "--out", str(mtp_rt), "--experts", "native"],
+            required=False,
+        )
+        run_tool(
+            "expert_profile",
+            [
+                str(py_exe),
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "from strata_control import qwen4_family; qwen4_family.write_uniform_profile(sys.argv[2])",
+                str(control_dir),
+                str(profile),
+            ],
+        )
+        _write_json_no_bom(stamp_path, expected_stamp)
+        return {
+            "dir": prepared,
+            "trunk": trunk,
+            "pack": pack,
+            "mtp_rt": mtp_rt if (mtp_ok and (mtp_rt / "dense.bin").is_file()) else Path(""),
+            "profile": profile,
+        }
+
+    def _build_run_config_locked(
+        self,
+        *,
+        control_dir: Path,
+        engine_dir: Path,
+        runtime_work: Path,
+        prepared: dict[str, Path],
+        shard2: Path,
+        mmproj: Path | None,
+        context_size: int,
+        port: int,
+        gpu_device: int,
+    ) -> Path:
+        """Build the Strata serve.server JSON config using Strata's own fit/WDDM rules."""
+        py_exe = control_dir / "python" / ("python.exe" if os.name == "nt" else "python3")
+        gpu_name, vram_gib = _detect_gpu_info(gpu_device)
+        ram_gib = _detect_total_ram_gib()
+        cfg_path = runtime_work / "strata-qwen4-run.json"
+        log_path = runtime_work / "logs" / "strata-engine.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+
+        params = {
+            "control_dir": str(control_dir),
+            "engine_dir": str(engine_dir),
+            "trunk": str(prepared["trunk"]),
+            "shard2": str(shard2),
+            "pack": str(prepared["pack"]),
+            "profile": str(prepared["profile"]),
+            "mtp_rt": str(prepared["mtp_rt"]) if str(prepared["mtp_rt"]) else "",
+            "mmproj": str(mmproj) if mmproj is not None and mmproj.is_file() else "",
+            "context_size": int(context_size),
+            "port": int(port),
+            "gpu_device": int(gpu_device),
+            "gpu_name": gpu_name,
+            "vram_gib": float(vram_gib),
+            "ram_gib": float(ram_gib),
+            "vision_threads": _vision_threads(),
+            "log_path": str(log_path),
+            "cfg_path": str(cfg_path),
+        }
+        helper = "\n".join((
+            "import json, os, sys",
+            "from pathlib import Path",
+            "p = json.loads(sys.argv[1])",
+            "sys.path.insert(0, p['control_dir'])",
+            "from strata_control import qwen4_family, qwen4_fit",
+            "eng = Path(p['engine_dir'])",
+            "exe = eng / ('strata.exe' if os.name == 'nt' else 'strata')",
+            "vexe = eng / ('strata-vision.exe' if os.name == 'nt' else 'strata-vision')",
+            "mmproj = Path(p['mmproj']) if p['mmproj'] else None",
+            "vision_enabled = bool(mmproj and mmproj.is_file() and vexe.is_file())",
+            "args = qwen4_family.gguf_engine_args(",
+            "    Path(p['trunk']), Path(p['shard2']),",
+            "    pack=Path(p['pack']), profile=Path(p['profile']),",
+            "    vision=mmproj if vision_enabled else None,",
+            "    ctx=int(p['context_size']), kv='int8',",
+            "    vram_gb=float(p['vram_gib']), ram_gb=float(p['ram_gib']),",
+            "    unified=False, backend='cuda',",
+            ")",
+            "args, _ = qwen4_family.raised_default_vram_reserve(args, float(p['vram_gib']))",
+            "if float(p['ram_gib']) < 44.0 and '--resident-experts' not in args:",
+            "    args.append('--resident-experts')",
+            "cfg = {",
+            "    'exe': str(exe), 'args': args, 'cwd': p['control_dir'],",
+            "    'tokenizer': str(Path(p['pack']) / 'tokenizer'),",
+            "    'model_name': 'qwen4-35b-a3b-ud-iq4-xs', 'arch': qwen4_family.ARCH,",
+            "    'log': p['log_path'], 'lib_dirs': [str(eng)],",
+            "    'port': int(p['port']), 'host': '127.0.0.1', 'gpu': int(p['gpu_device']),",
+            "    'drafting': 'off',",
+            "    'env': {",
+            "        'STRATA_RAM_KEEP_GIB': str(min(4, qwen4_family.ram_keep_gib(float(p['ram_gib'])))),",
+            "        'STRATA_RESIDENT_HEADROOM_GIB': '2.5',",
+            "        'STRATA_ARENA_RAM_WAIT_S': '2',",
+            "    },",
+            "    **qwen4_family.effort_keys('off'),",
+            "}",
+            "if p['mtp_rt']:",
+            "    cfg['qwen4_mtp'] = p['mtp_rt']",
+            "    cfg['qwen4_mtp_mode'] = 'on'",
+            "    cfg['qwen4_mtp_spec'] = qwen4_fit.mtp_spec_k(p['gpu_name'])",
+            "if vision_enabled:",
+            "    cfg['vision'] = {",
+            "        'exe': str(vexe), 'mmproj': str(mmproj), 'model': p['trunk'],",
+            "        'gpu': float(p['vram_gib']) >= 24.0, 'max_tokens': 2048,",
+            "        'threads': int(p['vision_threads']),",
+            "    }",
+            "Path(p['cfg_path']).parent.mkdir(parents=True, exist_ok=True)",
+            "Path(p['cfg_path']).write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding='utf-8')",
+        ))
+        completed = subprocess.run(
+            [str(py_exe), "-c", helper, json.dumps(params, ensure_ascii=False)],
+            cwd=str(control_dir),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip()[-800:]
+            raise RuntimeError(f"Strata 실행 설정 생성 실패: {detail}")
+        return cfg_path
+
+    def _start_server_locked(
+        self,
+        *,
+        key: StrataLaunchKey,
+        control_dir: Path,
+        engine_dir: Path,
+        cfg_path: Path,
+        runtime_work: Path,
+        load_timeout: float,
+    ) -> None:
+        self._stop_server_locked()
+        py_exe = control_dir / "python" / ("python.exe" if os.name == "nt" else "python3")
+        server_log = runtime_work / "logs" / "strata-server.log"
+        ready_file = runtime_work / "ready.json"
+        server_log.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            ready_file.unlink()
+        except FileNotFoundError:
+            pass
+
+        cmd = [
+            str(py_exe),
+            "-m",
+            "serve.server",
+            "--engine",
+            "strata",
+            "--config",
+            str(cfg_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(key.port),
+            "--no-api-key",
+            "--ready-file",
+            str(ready_file),
+        ]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(control_dir)
+        env["PYTHONUNBUFFERED"] = "1"
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        self._log_handle = server_log.open("ab")
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=str(control_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=self._log_handle,
+            stderr=subprocess.STDOUT,
+            env=env,
+            creationflags=creationflags,
+        )
+        self._base_url = f"http://127.0.0.1:{key.port}"
+        self._launch_key = key
+
+        deadline = time.monotonic() + float(load_timeout)
+        while time.monotonic() < deadline:
+            if _comfy_interrupted():
+                self._stop_server_locked()
+                raise RuntimeError("Strata 모델 로드가 취소되었습니다.")
+            if self._proc.poll() is not None:
+                code = self._proc.returncode
+                self._stop_server_locked()
+                tail = ""
+                try:
+                    tail = server_log.read_text(encoding="utf-8", errors="replace")[-1000:].strip()
+                except Exception:
+                    pass
+                raise RuntimeError(f"Strata 서버가 시작 중 종료되었습니다 (exit {code}). {tail}")
+            if ready_file.is_file():
+                try:
+                    info = json.loads(ready_file.read_text(encoding="utf-8"))
+                    state = str(info.get("state") or "").lower()
+                    if state in ("error", "failed"):
+                        detail = info.get("error") or info.get("message") or str(info)
+                        self._stop_server_locked()
+                        raise RuntimeError(f"Strata 모델 로드 실패: {detail}")
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+            if self._is_alive():
+                try:
+                    _, payload = self._http_json("GET", "/v1/models", timeout=5.0)
+                    models = payload.get("data") if isinstance(payload, dict) else None
+                    if isinstance(models, list) and models and isinstance(models[0], dict) and models[0].get("id"):
+                        self._model_id = str(models[0]["id"])
+                except Exception:
+                    pass
+                LOGGER.info("[SOYA Strata] Server ready on %s (model=%s)", self._base_url, self._model_id)
+                return
+            time.sleep(0.5)
+
+        self._stop_server_locked()
+        raise RuntimeError(f"Strata 서버 준비 대기 시간이 초과되었습니다 ({int(load_timeout)}초).")
+
+    def ensure_ready(
+        self,
+        *,
+        runtime_dir: str,
+        port: int,
+        model_subdir: str,
+        shard1_filename: str,
+        shard2_filename: str,
+        mmproj_filename: str,
+        context_size: int,
+        gpu_device: int,
+        load_timeout: float = 420.0,
+    ) -> tuple[str, str, int]:
+        """Ensure ComfyUI/other LLMs are released, Strata is running, and Qwen4 is loaded."""
+        self._ensure_handoff_registered()
+        runtime_root = _resolve_under_comfy(runtime_dir)
+        control_dir = runtime_root / "control"
+        engine_dir = runtime_root / "engine"
+        strata_exe = engine_dir / ("strata.exe" if os.name == "nt" else "strata")
+        if not strata_exe.is_file() or not (control_dir / "serve" / "server.py").is_file():
+            raise RuntimeError(
+                f"Strata 런타임을 찾을 수 없습니다: {runtime_root}. "
+                "워크플로우 관리에서 Qwen4 35B-A3B (Strata) 워크플로우를 먼저 설치하세요."
+            )
+
+        model_dir = (_comfy_root() / "models" / "LLM" / "gguf" / model_subdir).resolve()
+        shard1 = model_dir / shard1_filename
+        shard2 = model_dir / shard2_filename
+        mmproj = (model_dir / mmproj_filename) if mmproj_filename else None
+        if not shard1.is_file():
+            raise RuntimeError(
+                f"Qwen4 모델 샤드 1 파일이 없습니다: {shard1}. "
+                "워크플로우 관리에서 Qwen4 35B-A3B (Strata) 워크플로우를 먼저 설치하세요."
+            )
+        if not shard2.is_file():
+            raise RuntimeError(
+                f"Qwen4 모델 샤드 2(PLE) 파일이 없습니다: {shard2}. "
+                "워크플로우 관리에서 Qwen4 35B-A3B (Strata) 워크플로우를 먼저 설치하세요."
+            )
+
+        # Free other local LLMs (e.g. llama-server) and ComfyUI GPU/RAM models before allocating.
+        prepare_for_local_llm("strata")
+
+        key = StrataLaunchKey(
+            runtime_dir=str(runtime_root),
+            port=int(port),
+            model_dir=str(model_dir),
+            shard1_filename=shard1_filename,
+            shard2_filename=shard2_filename,
+            mmproj_filename=mmproj_filename,
+            context_size=int(context_size),
+            gpu_device=int(gpu_device),
+        )
+        with self._lock:
+            if self._is_alive() and self._launch_key == key:
+                assert self._base_url is not None
+                return self._base_url, self._model_id, int(context_size)
+
+            prepared = self._ensure_prepared_model_locked(
+                control_dir=control_dir,
+                model_dir=model_dir,
+                shard1=shard1,
+            )
+            runtime_work = _comfy_root() / "strata" / "runtime"
+            cfg_path = self._build_run_config_locked(
+                control_dir=control_dir,
+                engine_dir=engine_dir,
+                runtime_work=runtime_work,
+                prepared=prepared,
+                shard2=shard2,
+                mmproj=mmproj,
+                context_size=int(context_size),
+                port=int(port),
+                gpu_device=int(gpu_device),
+            )
+            self._start_server_locked(
+                key=key,
+                control_dir=control_dir,
+                engine_dir=engine_dir,
+                cfg_path=cfg_path,
+                runtime_work=runtime_work,
+                load_timeout=load_timeout,
+            )
+            assert self._base_url is not None
+            return self._base_url, self._model_id, int(context_size)
+
+    def count_tokens(self, *, base_url: str, model_id: str, prompt: str,
+                     images: list[tuple[str, str]]) -> int:
+        """Count text tokens via Strata's tokenizer endpoint and add Qwen4-VL image patch tokens."""
+        body = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            base_url + "/v1/messages/count_tokens",
+            data=data,
+            method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=60.0) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(f"Strata 토큰 계산 실패 (HTTP {exc.code}): {detail}") from None
+        count = payload.get("input_tokens")
+        if not isinstance(count, int) or isinstance(count, bool):
+            raise RuntimeError("Strata 입력 토큰 수를 확인하지 못했습니다.")
+        image_tokens = sum(_estimate_qwen_image_tokens(encoded) for _, encoded in images)
+        return count + image_tokens
+
+    def stream_chat_completion(
+        self,
+        *,
+        base_url: str,
+        model_id: str,
+        prompt: str,
+        images: list[tuple[str, str]],
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        presence_penalty: float,
+        seed: int,
+        thinking_mode: str,
+        reasoning_budget: int,
+        node_id: str,
+        extra_pnginfo: Any = None,
+        request_timeout: float = 600.0,
+    ) -> tuple[str, str, dict[str, Any], str]:
+        prompt_id, client_id = _prompt_context(extra_pnginfo)
+        session = self._live.start(prompt_id=prompt_id, node_id=node_id, client_id=client_id)
+        try:
+            content: Any
+            if images:
+                parts: list[dict[str, Any]] = [
+                    {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{encoded}"}}
+                    for media_type, encoded in images
+                ]
+                parts.append({"type": "text", "text": prompt})
+                content = parts
+            else:
+                content = prompt
+
+            payload: dict[str, Any] = {
+                "model": model_id,
+                "messages": [{"role": "user", "content": content}],
+                "max_tokens": int(max_tokens),
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "top_k": int(top_k),
+                "presence_penalty": float(presence_penalty),
+                "seed": int(seed),
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "reasoning_effort": "high" if thinking_mode == "on" else "off",
+            }
+            if thinking_mode == "on" and reasoning_budget > 0:
+                payload["reasoning_budget_tokens"] = int(reasoning_budget)
+
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            request = urllib.request.Request(
+                base_url + "/v1/chat/completions",
+                data=data,
+                method="POST",
+                headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+            )
+
+            reasoning_chunks: list[str] = []
+            response_chunks: list[str] = []
+            usage: dict[str, Any] = {}
+            finish_reason = ""
+            response_obj = None
+
+            def abort_stream() -> None:
+                if response_obj is not None:
+                    try:
+                        response_obj.close()
+                    except Exception:
+                        pass
+
+            with self._generation_lock:
+                try:
+                    response_obj = urllib.request.urlopen(request, timeout=request_timeout)
+                except urllib.error.HTTPError as exc:
+                    detail = exc.read().decode("utf-8", errors="replace")[:800]
+                    raise RuntimeError(f"Strata 생성 요청 실패 (HTTP {exc.code}): {detail}") from None
+                session.set_cancel_callback(abort_stream)
+                try:
+                    while True:
+                        if session.cancelled.is_set() or _comfy_interrupted():
+                            abort_stream()
+                            session.emit(phase="cancelled", terminal=True, force=True)
+                            raise RuntimeError("Strata 생성이 취소되었습니다.")
+                        raw_line = response_obj.readline()
+                        if not raw_line:
+                            break
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line or line.startswith(":"):
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        body_text = line[5:].strip()
+                        if body_text == "[DONE]":
+                            break
+                        try:
+                            frame = json.loads(body_text)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(frame, dict) and isinstance(frame.get("error"), dict):
+                            err_msg = frame["error"].get("message") or json.dumps(frame["error"], ensure_ascii=False)
+                            raise RuntimeError(f"Strata 스트리밍 오류: {err_msg}")
+                        if isinstance(frame.get("usage"), dict):
+                            usage = dict(frame["usage"])
+                        choices = frame.get("choices") or []
+                        if choices and isinstance(choices[0], dict):
+                            choice = choices[0]
+                            if choice.get("finish_reason"):
+                                finish_reason = str(choice["finish_reason"])
+                            delta = choice.get("delta") or {}
+                            if isinstance(delta, dict):
+                                r_text = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                                c_text = delta.get("content") or ""
+                                if r_text:
+                                    reasoning_chunks.append(r_text)
+                                    session.emit(phase="reasoning", thinking_delta=r_text, usage=usage or None)
+                                if c_text:
+                                    response_chunks.append(c_text)
+                                    session.emit(phase="generating", response_delta=c_text, usage=usage or None)
+                finally:
+                    try:
+                        response_obj.close()
+                    except Exception:
+                        pass
+
+            full_thinking = "".join(reasoning_chunks)
+            full_response = "".join(response_chunks)
+            session.emit(
+                phase="complete",
+                usage=usage or None,
+                finish_reason=finish_reason or "stop",
+                terminal=True,
+                force=True,
+            )
+            return full_response, full_thinking, usage, finish_reason or "stop"
+        except Exception:
+            if not session.terminal:
+                session.emit(phase="failed", terminal=True, force=True)
+            raise
+        finally:
+            self._live.finish(session)
+
+
+def _comfy_interrupted() -> bool:
+    try:
+        import comfy.model_management as mm
+        return bool(mm.processing_interrupted())
+    except Exception:
+        return False
+
+
+_MANAGER: StrataRuntimeManager | None = None
+_MANAGER_LOCK = threading.Lock()
+
+
+def get_strata_manager() -> StrataRuntimeManager:
+    global _MANAGER
+    with _MANAGER_LOCK:
+        if _MANAGER is None:
+            _MANAGER = StrataRuntimeManager()
+        return _MANAGER
