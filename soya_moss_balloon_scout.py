@@ -1262,6 +1262,29 @@ def plan_balloons_from_silhouettes(
     return out, orig_source_indices, debug_summary
 
 
+def _build_pass2_prefix_probe_text(
+    scout_layout: dict,
+    orig_layout: Optional[dict] = None,
+) -> str:
+    """Serialize a probe layout with one text item appended to locate the exact Pass-2 BPE prefix boundary."""
+    probe = copy.deepcopy(scout_layout)
+    items = list(probe.get("items") or [])
+    sample_text_item = None
+    if isinstance(orig_layout, dict):
+        for item in orig_layout.get("items") or ():
+            if isinstance(item, dict) and str(item.get("label") or "").strip().lower() == "text":
+                sample_text_item = copy.deepcopy(item)
+                break
+    if sample_text_item is None:
+        sample_text_item = {"label": "text", "text": "", "caption": "", "bbox": [0, 0, 1, 1]}
+    items.append(sample_text_item)
+    probe["items"] = items
+    if any(isinstance(it, dict) and it.get("bbox") is not None for it in items):
+        probe.setdefault("bbox_coord_space", "abs_centralized")
+        probe.setdefault("bbox_format", "yxyx")
+    return serialize_moss_layout(probe)
+
+
 def encode_moss_layout_conditioning(
     clip,
     layout: dict,
@@ -1271,6 +1294,8 @@ def encode_moss_layout_conditioning(
     orig_char_item_indices: Optional[dict[int, int]] = None,
     orig_source_indices: Optional[dict[int, int]] = None,
     scout_context: Optional[dict] = None,
+    capture_prefix_for_layout: Optional[dict] = None,
+    prefix_cache: Optional[dict] = None,
 ):
     """Encode ``layout`` with Qwen3.5 CLIP and attach character/text attention token spans."""
     from .soya_model_memory import model_phase
@@ -1280,11 +1305,27 @@ def encode_moss_layout_conditioning(
         extract_moss_character_tokens,
         extract_moss_text_tokens,
     )
+    from .soya_moss_prefix_cache import (
+        compute_common_token_prefix_len,
+        encode_qwen35_tokens,
+    )
 
     moss_text = serialize_moss_layout(layout)
+    captured_cache = None
     with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
         tokens = clip.tokenize(moss_text)
-        cond = clip.encode_from_tokens_scheduled(tokens)
+        capture_len = None
+        if capture_prefix_for_layout is not None and prefix_cache is None:
+            probe_text = _build_pass2_prefix_probe_text(layout, capture_prefix_for_layout)
+            capture_len = compute_common_token_prefix_len(clip, tokens, probe_text)
+        cond, captured_cache = encode_qwen35_tokens(
+            clip,
+            tokens,
+            capture_prefix_len=capture_len if capture_len else None,
+            prefix_cache=prefix_cache,
+        )
+    if captured_cache is not None and isinstance(scout_context, dict):
+        scout_context["prefix_cache"] = captured_cache
 
     if (
         isinstance(layout, dict)

@@ -727,13 +727,16 @@ class SoyaMossPromptEncodeV2_mdsoya:
                 sequential_offload=sequential_offload,
                 orig_char_item_indices=orig_char_item_indices,
                 scout_context=scout_ctx,
+                capture_prefix_for_layout=layout,
             )
             return (cond,)
         if not isinstance(layout, dict):
             from .soya_model_memory import model_phase
+            from .soya_moss_prefix_cache import encode_qwen35_tokens
             moss_text = field_value(payload, "moss", "STRING")
             with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
-                return (clip.encode_from_tokens_scheduled(clip.tokenize(moss_text)),)
+                cond, _ = encode_qwen35_tokens(clip, clip.tokenize(moss_text))
+                return (cond,)
         cond = encode_moss_layout_conditioning(
             clip,
             layout,
@@ -757,11 +760,22 @@ class SoyaMossNegativeEncodeV2_mdsoya:
 
     def encode(self, clip, prompt_json):
         from .soya_model_memory import model_phase
+        from .soya_moss_prefix_cache import encode_qwen35_tokens
         payload = read_payload(prompt_json)
         sequential_offload = read_field(payload, "workflow.sequential_offload", False) is True
         negative = field_value(payload, "workflow.negative", "STRING")
-        with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
-            return (clip.encode_from_tokens_scheduled(clip.tokenize(negative)),)
+
+        def _encode_negative():
+            with model_phase(clip.patcher, sequential_offload, "text encoder", auto_guard=True):
+                cond, _ = encode_qwen35_tokens(clip, clip.tokenize(negative))
+                return (cond,)
+
+        return reuse_resolved_output(
+            self,
+            (clip, getattr(clip, "patcher", None), negative),
+            _encode_negative,
+            "SoyaMossNegativeEncodeV2_mdsoya",
+        )
 
 
 class SoyaMossOptionalLoraV2_mdsoya:
@@ -1317,47 +1331,52 @@ def register_illustration_v2(class_mappings, display_mappings):
                                     scout_ctx = None
 
                         if is_first_moss_sampler and isinstance(scout_ctx, dict):
-                            pass2_layout = scout_ctx["layout"]
-                            orig_source_indices = None
+                            prefix_cache = scout_ctx.pop("prefix_cache", None)
                             try:
-                                scout_data = run_attention_scout(
-                                    model=raw_input_model if raw_input_model is not None else kwargs["model"],
-                                    scout_positive=positive,
-                                    negative=kwargs["negative"],
-                                    latent_image=kwargs["latent_image"],
-                                    seed=int(kwargs.get("seed", 0)),
-                                    steps=int(kwargs.get("steps") or 5),
-                                    scheduler=str(kwargs.get("scheduler") or "simple"),
-                                    scout_token_info=token_info,
-                                    sequential_offload=sequential_offload,
-                                    auto_guard=is_moss_phase_node,
-                                )
-                                scout_weights = scout_data.get("weights_chw")
-                                scout_chars = scout_data.get("char_names") or []
-                                if scout_weights is not None and scout_chars:
-                                    pass2_layout, orig_source_indices, scout_summary = plan_balloons_from_silhouettes(
-                                        scout_ctx["layout"],
-                                        scout_ctx.get("dialogue_meta") or [],
-                                        scout_weights,
-                                        scout_chars,
-                                        occ_weights_mhw=scout_data.get("occ_weights_mhw"),
-                                        occ_item_indices=scout_data.get("occ_item_indices"),
+                                pass2_layout = scout_ctx["layout"]
+                                orig_source_indices = None
+                                try:
+                                    scout_data = run_attention_scout(
+                                        model=raw_input_model if raw_input_model is not None else kwargs["model"],
+                                        scout_positive=positive,
+                                        negative=kwargs["negative"],
+                                        latent_image=kwargs["latent_image"],
+                                        seed=int(kwargs.get("seed", 0)),
+                                        steps=int(kwargs.get("steps") or 5),
+                                        scheduler=str(kwargs.get("scheduler") or "simple"),
+                                        scout_token_info=token_info,
+                                        sequential_offload=sequential_offload,
+                                        auto_guard=is_moss_phase_node,
                                     )
-                                    logging.info(
-                                        "[MOSS:SCOUT] planned %d balloon(s): %s",
-                                        len(scout_summary),
-                                        scout_summary,
-                                    )
-                            except Exception as exc:
-                                logging.warning("[MOSS:SCOUT] fallback to original layout after error: %s", exc)
+                                    scout_weights = scout_data.get("weights_chw")
+                                    scout_chars = scout_data.get("char_names") or []
+                                    if scout_weights is not None and scout_chars:
+                                        pass2_layout, orig_source_indices, scout_summary = plan_balloons_from_silhouettes(
+                                            scout_ctx["layout"],
+                                            scout_ctx.get("dialogue_meta") or [],
+                                            scout_weights,
+                                            scout_chars,
+                                            occ_weights_mhw=scout_data.get("occ_weights_mhw"),
+                                            occ_item_indices=scout_data.get("occ_item_indices"),
+                                        )
+                                        logging.info(
+                                            "[MOSS:SCOUT] planned %d balloon(s): %s",
+                                            len(scout_summary),
+                                            scout_summary,
+                                        )
+                                except Exception as exc:
+                                    logging.warning("[MOSS:SCOUT] fallback to original layout after error: %s", exc)
 
-                            pass2_cond = encode_moss_layout_conditioning(
-                                scout_ctx["clip"],
-                                pass2_layout,
-                                routing="attention",
-                                sequential_offload=bool(scout_ctx.get("sequential_offload")),
-                                orig_source_indices=orig_source_indices,
-                            )
+                                pass2_cond = encode_moss_layout_conditioning(
+                                    scout_ctx["clip"],
+                                    pass2_layout,
+                                    routing="attention",
+                                    sequential_offload=bool(scout_ctx.get("sequential_offload")),
+                                    orig_source_indices=orig_source_indices,
+                                    prefix_cache=prefix_cache,
+                                )
+                            finally:
+                                prefix_cache = None
                             kwargs["positive"] = pass2_cond
                             if raw_input_model is not None and hasattr(raw_input_model, "set_attachments"):
                                 raw_input_model.set_attachments(MOSS_SCOUT_POSITIVE_ATTACHMENT, pass2_cond)
