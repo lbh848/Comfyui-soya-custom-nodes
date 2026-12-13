@@ -310,6 +310,11 @@ from .soya_gemma4_vision import register_gemma4_vision
 register_gemma4_vision(NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS)
 # END SOYA GEMMA VISION
 
+# BEGIN SOYA MAGNITUDE VISION
+from .soya_magnitude_vision import register_magnitude_vision
+register_magnitude_vision(NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS)
+# END SOYA MAGNITUDE VISION
+
 # BEGIN SOYA SEE-THROUGH EXPERIMENTAL
 from .soya_see_through import register_see_through
 register_see_through(NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS)

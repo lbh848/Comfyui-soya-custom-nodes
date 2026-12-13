@@ -6,7 +6,7 @@ import logging
 
 import nodes
 
-from .soya_vram_handoff import install_vram_handoff
+from .soya_vram_handoff import install_vram_handoff, prepare_for_local_llm
 from .soya_illustration_json_v2 import image_tensor
 from .soya_gemma4_context import fit_history
 
@@ -96,6 +96,7 @@ class SoyaGemma4Vision_mdsoya:
         package = start_class.__module__.rsplit(".nodes.", 1)[0]
         service = importlib.import_module(f"{package}.runtime.service").get_runtime_service()
         install_vram_handoff(service)
+        prepare_for_local_llm("llamacpp")
         starter = importlib.import_module(start_class.__module__)
         catalog = importlib.import_module(f"{package}.models.catalog").ModelCatalog()
         resolution = starter.resolve_direct_projector(
@@ -116,7 +117,7 @@ class SoyaGemma4Vision_mdsoya:
         manager = starter.get_server_manager()
         success, error = manager.start(
             config, timeout=180, binary_path=starter.optional_path(binary_path),
-            unload_comfy_models_before_start=True, projector_status=resolution.status_dict(),
+            unload_comfy_models_before_start=False, projector_status=resolution.status_dict(),
         )
         if not success:
             raise RuntimeError(f"Gemma runtime could not start: {error}")
