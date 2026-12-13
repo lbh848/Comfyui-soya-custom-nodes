@@ -1386,6 +1386,54 @@ class Reader:
 
 
 # ---------------------------------------------------------------------------
+# CPU reference VAE latent LRU cache (keyed by image SHA-256 + VAE/model)
+# ---------------------------------------------------------------------------
+
+from .soya_model_memory import (
+    DEFAULT_SNAPREF_CACHE_MAX,
+    MAX_SNAPREF_CACHE_MAX,
+    SNAPREF_CACHE_MAX_KEY,
+    normalize_snapref_cache_max,
+    resolve_snapref_cache_max,
+)
+
+_REF_LATENT_CACHE_LOCK = threading.RLock()
+_REF_LATENT_CACHE: "OrderedDict[tuple, tuple[torch.Tensor, Optional[torch.Tensor], tuple[int, int], int, str]]" = OrderedDict()
+
+
+def clear_ref_latent_cache() -> None:
+    """Discard cached CPU reference VAE latents and foreground masks."""
+    with _REF_LATENT_CACHE_LOCK:
+        _REF_LATENT_CACHE.clear()
+
+
+def _trim_ref_latent_cache(max_entries: int) -> None:
+    limit = normalize_snapref_cache_max(max_entries)
+    with _REF_LATENT_CACHE_LOCK:
+        if limit <= 0:
+            _REF_LATENT_CACHE.clear()
+            return
+        while len(_REF_LATENT_CACHE) > limit:
+            _REF_LATENT_CACHE.popitem(last=False)
+
+
+def _ref_vae_signature(model, vae, dm) -> tuple:
+    raw_vae = getattr(vae, "component", vae)
+    vae_patcher = getattr(raw_vae, "patcher", None)
+    inner_model = getattr(model, "model", None)
+    latent_format = getattr(inner_model, "latent_format", None)
+    return (
+        id(vae_patcher) if vae_patcher is not None else id(raw_vae),
+        getattr(vae_patcher, "clone_base_uuid", None) if vae_patcher is not None else None,
+        getattr(vae_patcher, "patches_uuid", None) if vae_patcher is not None else None,
+        type(dm).__name__,
+        getattr(dm, "latent_channels", None),
+        type(latent_format).__name__ if latent_format is not None else None,
+        getattr(latent_format, "scale_factor", None) if latent_format is not None else None,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Memory release hook (ComfyUI unload_all_models / soft_empty_cache)
 # ---------------------------------------------------------------------------
 
@@ -1414,11 +1462,15 @@ def hook_memory_release() -> bool:
             continue
 
         def wrapped(*args, _orig=orig, _name=name, **kwargs):
-            if _name == "unload_all_models" or kwargs.get("force") or (args and args[0]):
+            if _name == "unload_all_models":
+                STORE.release()
+                clear_ref_latent_cache()
+            elif kwargs.get("force") or (args and args[0]):
                 STORE.release()
             return _orig(*args, **kwargs)
 
         wrapped._snapref_moss_hooked = True
+        wrapped._orig = orig
         setattr(mm, name, wrapped)
     return True
 
@@ -1427,7 +1479,7 @@ def hook_memory_release() -> bool:
 # Reference preparation & SOYA V2 node
 # ---------------------------------------------------------------------------
 
-def _prepare_reference(
+def _prepare_reference_details(
     model,
     vae,
     dm,
@@ -1437,7 +1489,7 @@ def _prepare_reference(
     max_pixels: int,
     matting_dirs: Sequence[str],
     sequential_offload: bool,
-) -> Reference:
+) -> tuple[Reference, tuple[int, int], int, str]:
     from .soya_model_memory import model_phase
 
     ref, geom = fit_ref(pic.rgb, max_pixels=max_pixels)
@@ -1475,7 +1527,77 @@ def _prepare_reference(
         )
     total = g[0] * g[1]
     note = f"{pic.label} {ref.size[0]}x{ref.size[1]}, keys {total if keep is None else len(keep)}/{total} ({src}), weight {pic.weight:g}"
-    return Reference(latent, None if keep is None else torch.from_numpy(keep), pic.weight, note)
+    reference = Reference(latent, None if keep is None else torch.from_numpy(keep), pic.weight, note)
+    return reference, (int(ref.size[0]), int(ref.size[1])), int(total), src
+
+
+def _prepare_reference(
+    model,
+    vae,
+    dm,
+    pic: Picture,
+    *,
+    background: str,
+    max_pixels: int,
+    matting_dirs: Sequence[str],
+    sequential_offload: bool,
+) -> Reference:
+    reference, _, _, _ = _prepare_reference_details(
+        model, vae, dm, pic,
+        background=background,
+        max_pixels=max_pixels,
+        matting_dirs=matting_dirs,
+        sequential_offload=sequential_offload,
+    )
+    return reference
+
+
+def _prepare_reference_from_bytes(
+    model,
+    vae,
+    dm,
+    raw_bytes: bytes,
+    *,
+    weight: float,
+    label: str,
+    background: str,
+    max_pixels: int,
+    matting_dirs: Sequence[str],
+    sequential_offload: bool,
+    cache_max: int = DEFAULT_SNAPREF_CACHE_MAX,
+) -> Reference:
+    limit = normalize_snapref_cache_max(cache_max)
+    cache_key = None
+    if limit > 0:
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        cache_key = (digest, background, int(max_pixels), _ref_vae_signature(model, vae, dm))
+        with _REF_LATENT_CACHE_LOCK:
+            cached = _REF_LATENT_CACHE.get(cache_key)
+            if cached is not None:
+                _REF_LATENT_CACHE.move_to_end(cache_key)
+                cached_latent, cached_keep, ref_size, total, src = cached
+                key_count = total if cached_keep is None else int(cached_keep.numel())
+                note = (
+                    f"{label} {ref_size[0]}x{ref_size[1]}, keys {key_count}/{total} "
+                    f"({src}, cached), weight {float(weight):g}"
+                )
+                return Reference(cached_latent, cached_keep, weight, note)
+
+    rgb, alpha = open_picture_bytes(raw_bytes)
+    reference, ref_size, total, src = _prepare_reference_details(
+        model, vae, dm, Picture(rgb, alpha, weight, label),
+        background=background,
+        max_pixels=max_pixels,
+        matting_dirs=matting_dirs,
+        sequential_offload=sequential_offload,
+    )
+    if cache_key is not None and "no background removal" not in src:
+        with _REF_LATENT_CACHE_LOCK:
+            _REF_LATENT_CACHE[cache_key] = (reference.latent, reference.keep, ref_size, total, src)
+            _REF_LATENT_CACHE.move_to_end(cache_key)
+            while len(_REF_LATENT_CACHE) > limit:
+                _REF_LATENT_CACHE.popitem(last=False)
+    return reference
 
 
 def _scene_character_boxes(
@@ -1609,6 +1731,11 @@ class SoyaMossSnapRefV2_mdsoya:
         layout = layout if isinstance(layout, dict) else {}
         workflow = payload.get("workflow") if isinstance(payload.get("workflow"), dict) else {}
         sequential_offload = read_field(payload, "workflow.sequential_offload", False) is True
+        snapref_cache_max = resolve_snapref_cache_max(payload)
+        if snapref_cache_max <= 0:
+            clear_ref_latent_cache()
+        else:
+            _trim_ref_latent_cache(snapref_cache_max)
 
         from .soya_moss_attention_routing import resolve_character_routing
 
@@ -1639,13 +1766,18 @@ class SoyaMossSnapRefV2_mdsoya:
                 continue
             refs: List[Reference] = []
             for idx, entry in enumerate(entries, start=1):
-                rgb, alpha = open_picture_bytes(asset_bytes(payload, entry["asset"]))
+                raw_bytes = asset_bytes(payload, entry["asset"])
                 kind = str(entry.get("kind") or "representative")
                 label = f"{display_name}#{idx}({kind})"
-                ref = _prepare_reference(
-                    model, vae, dm, Picture(rgb, alpha, entry["weight"], label),
-                    background=background, max_pixels=max_pixels,
-                    matting_dirs=matting_dirs, sequential_offload=sequential_offload,
+                ref = _prepare_reference_from_bytes(
+                    model, vae, dm, raw_bytes,
+                    weight=entry["weight"],
+                    label=label,
+                    background=background,
+                    max_pixels=max_pixels,
+                    matting_dirs=matting_dirs,
+                    sequential_offload=sequential_offload,
+                    cache_max=snapref_cache_max,
                 )
                 refs.append(ref)
                 notes.append(ref.note)

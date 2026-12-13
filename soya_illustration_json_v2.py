@@ -4,6 +4,7 @@ Existing node classes and IDs retain their behavior. Models, samplers and
 detailers are reused; only the V2 input contract and in-memory asset I/O differ.
 """
 import base64
+from collections import OrderedDict
 import copy
 import hashlib
 import importlib
@@ -278,6 +279,35 @@ def reuse_resolved_output(node, inputs, execute, label):
     result = execute()
     node._resolved_cache = (signature, inputs, result)
     logging.info("[Soya:JSONReuse] %s: updated", label)
+    return result
+
+
+MOSS_NEGATIVE_CACHE_MAX = 16
+
+
+def reuse_resolved_output_lru(node, inputs, execute, label, *, max_entries=MOSS_NEGATIVE_CACHE_MAX, scope_inputs=None):
+    """Keep up to ``max_entries`` resolved results in an LRU cache per active scope."""
+    limit = max(1, int(max_entries))
+    scope_sig = resolved_input_signature(scope_inputs) if scope_inputs is not None else None
+    signature = resolved_input_signature(inputs)
+    state = getattr(node, "_resolved_lru_cache", None)
+    if state is None or state[0] != scope_sig:
+        # Drop references to any previous CLIP/model scope before building a new cache.
+        node._resolved_lru_cache = None
+        entries = OrderedDict()
+    else:
+        entries = state[2]
+    if signature in entries:
+        entries.move_to_end(signature)
+        logging.info("[Soya:JSONReuse] %s: reuse (cache=%d/%d)", label, len(entries), limit)
+        return entries[signature]
+    result = execute()
+    entries[signature] = result
+    entries.move_to_end(signature)
+    while len(entries) > limit:
+        entries.popitem(last=False)
+    node._resolved_lru_cache = (scope_sig, scope_inputs, entries)
+    logging.info("[Soya:JSONReuse] %s: updated (cache=%d/%d)", label, len(entries), limit)
     return result
 
 
@@ -770,11 +800,13 @@ class SoyaMossNegativeEncodeV2_mdsoya:
                 cond, _ = encode_qwen35_tokens(clip, clip.tokenize(negative))
                 return (cond,)
 
-        return reuse_resolved_output(
+        return reuse_resolved_output_lru(
             self,
             (clip, getattr(clip, "patcher", None), negative),
             _encode_negative,
             "SoyaMossNegativeEncodeV2_mdsoya",
+            max_entries=MOSS_NEGATIVE_CACHE_MAX,
+            scope_inputs=(clip, getattr(clip, "patcher", None)),
         )
 
 
@@ -1106,6 +1138,8 @@ def register_illustration_v2(class_mappings, display_mappings):
                     resolved = {key: [value] for key, value in resolved.items()}
                 kwargs.update(resolved)
                 fields = payload.get("fields", {})
+                from .soya_model_memory import resolve_snapref_cache_max
+                snapref_cache_max = resolve_snapref_cache_max(payload)
                 if spec["base"] == "SoyaFirstSampler_mdsoya":
                     multi = fields.get("MULTI_CHAR", {})
                     masks = regional_masks(payload)
@@ -1126,6 +1160,7 @@ def register_illustration_v2(class_mappings, display_mappings):
                         _embedded_reference_images=images,
                         _embedded_style_references=stage_style_reference_images(payload, "first"),
                         _style_reference_settings=style_reference_settings(payload),
+                        _snapref_cache_max=snapref_cache_max,
                     )
                     bg_i2i = _resolve_bg_i2i(payload, "anima")
                     if bg_i2i is not None:
@@ -1161,7 +1196,10 @@ def register_illustration_v2(class_mappings, display_mappings):
                             "lora_activate": fields.get("LORA_ACTIVATE", False),
                             "lora_data": fields.get("LORA_DATA", {"list": []}),
                             "images": stage_reference_images(payload, "hires"),
-                            "settings": {key: value for key, value in fields.get("SNAPREF", {}).items() if key != "references"},
+                            "settings": {
+                                **{key: value for key, value in fields.get("SNAPREF", {}).items() if key != "references"},
+                                "snapref_cache_max": snapref_cache_max,
+                            },
                             "style_images": stage_style_reference_images(payload, "hires"),
                             "style_settings": style_reference_settings(payload),
                         }
@@ -1173,7 +1211,10 @@ def register_illustration_v2(class_mappings, display_mappings):
                     if kwargs.get("base_model", "").strip() == "anima" and str(kwargs["enable"]).strip().lower() in {"true", "1", "yes"}:
                         stage = "face" if spec["base"] == "SoyaCharLoraFaceDetailer_mdsoya" else "eye"
                         kwargs["_reference_images"] = stage_reference_images(payload, stage)
-                        kwargs["_reference_settings"] = {key: value for key, value in fields.get("SNAPREF", {}).items() if key != "references"}
+                        kwargs["_reference_settings"] = {
+                            **{key: value for key, value in fields.get("SNAPREF", {}).items() if key != "references"},
+                            "snapref_cache_max": snapref_cache_max,
+                        }
                         kwargs["_style_reference_images"] = stage_style_reference_images(payload, stage)
                         kwargs["_style_reference_settings"] = style_reference_settings(payload)
                 elif spec["base"] == "SoyaHandDetailerToggle_mdsoya" and sampling["key"] == "ANIMA_HAND_DETAILER":
@@ -1186,7 +1227,10 @@ def register_illustration_v2(class_mappings, display_mappings):
                                 "masks": regional_masks(payload),
                                 "names": multi["char_name_list"] if multi.get("enable") else list(images),
                                 "images": images,
-                                "settings": {key: value for key, value in fields.get("SNAPREF", {}).items() if key != "references"},
+                                "settings": {
+                                    **{key: value for key, value in fields.get("SNAPREF", {}).items() if key != "references"},
+                                    "snapref_cache_max": snapref_cache_max,
+                                },
                                 "style_images": style_images,
                                 "style_settings": style_reference_settings(payload),
                             }

@@ -84,26 +84,29 @@ def _hook_installed(fn, attr: str) -> bool:
 
 
 def hook_memory_release() -> bool:
-    """Ensure ComfyUI memory cleanup also offloads the cached GPU face detector."""
+    """Offload the cached GPU face detector only on full model unloads.
+
+    Keeping the tiny (~6 MB) detector resident across ``soft_empty_cache``
+    avoids unnecessary GPU->CPU->GPU transfers between generations.
+    """
     try:
         import comfy.model_management as mm
     except ImportError:
         return False
-    for name in ("unload_all_models", "soft_empty_cache"):
-        orig = getattr(mm, name, None)
-        # Other Soya modules wrap the same ComfyUI functions. Checking only the
-        # current head would let two modules re-wrap each other's wrapper on
-        # every run until unload_all_models exceeds the recursion limit.
-        if orig is None or _hook_installed(orig, "_soya_face_tracking_hooked"):
-            continue
+    orig = getattr(mm, "unload_all_models", None)
+    # Other Soya modules wrap the same ComfyUI function. Checking only the
+    # current head would let two modules re-wrap each other's wrapper on
+    # every run until unload_all_models exceeds the recursion limit.
+    if orig is None or _hook_installed(orig, "_soya_face_tracking_hooked"):
+        return orig is not None
 
-        def wrapped(*args, _orig=orig, _name=name, **kwargs):
-            if _name == "unload_all_models" or kwargs.get("force") or (args and args[0]):
-                release_detector_gpu()
-            return _orig(*args, **kwargs)
+    def wrapped(*args, _orig=orig, **kwargs):
+        release_detector_gpu()
+        return _orig(*args, **kwargs)
 
-        wrapped._soya_face_tracking_hooked = True
-        setattr(mm, name, wrapped)
+    wrapped._soya_face_tracking_hooked = True
+    wrapped._orig = orig
+    setattr(mm, "unload_all_models", wrapped)
     return True
 
 

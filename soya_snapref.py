@@ -5,9 +5,12 @@ and ArcAnima/SnapRef. See third_party/SnapRef-LICENSE.md and SnapRef-NOTICE.txt.
 """
 
 import copy
+import hashlib
 import json
 import math
+import threading
 import traceback
+from collections import OrderedDict
 from functools import partial
 
 import torch
@@ -20,6 +23,66 @@ import comfy.utils
 import comfy.model_management
 import comfy.model_prefetch
 from .anima_regional_conditioning import _masked_attn_op
+from .soya_model_memory import DEFAULT_SNAPREF_CACHE_MAX, normalize_snapref_cache_max
+
+
+_REF_LATENT_CACHE_LOCK = threading.RLock()
+_REF_LATENT_CACHE: "OrderedDict[tuple, tuple[torch.Tensor, int, int]]" = OrderedDict()
+
+
+def clear_ref_latent_cache() -> None:
+    """Discard cached CPU reference VAE latents."""
+    with _REF_LATENT_CACHE_LOCK:
+        _REF_LATENT_CACHE.clear()
+
+
+def _trim_ref_latent_cache(max_entries: int) -> None:
+    limit = normalize_snapref_cache_max(max_entries)
+    with _REF_LATENT_CACHE_LOCK:
+        if limit <= 0:
+            _REF_LATENT_CACHE.clear()
+            return
+        while len(_REF_LATENT_CACHE) > limit:
+            _REF_LATENT_CACHE.popitem(last=False)
+
+
+def _hook_installed(fn, attr: str) -> bool:
+    seen = set()
+    while fn is not None and id(fn) not in seen:
+        if getattr(fn, attr, False):
+            return True
+        seen.add(id(fn))
+        fn = getattr(fn, "_orig", None)
+    return False
+
+
+def hook_memory_release() -> bool:
+    orig = getattr(comfy.model_management, "unload_all_models", None)
+    if orig is None or _hook_installed(orig, "_soya_snapref_hooked"):
+        return orig is not None
+
+    def wrapped(*args, _orig=orig, **kwargs):
+        clear_ref_latent_cache()
+        return _orig(*args, **kwargs)
+
+    wrapped._soya_snapref_hooked = True
+    wrapped._orig = orig
+    setattr(comfy.model_management, "unload_all_models", wrapped)
+    return True
+
+
+def _ref_vae_signature(model, vae) -> tuple:
+    raw_vae = getattr(vae, "component", vae)
+    vae_patcher = getattr(raw_vae, "patcher", None)
+    inner_model = getattr(model, "model", None)
+    latent_format = getattr(inner_model, "latent_format", None)
+    return (
+        id(vae_patcher) if vae_patcher is not None else id(raw_vae),
+        getattr(vae_patcher, "clone_base_uuid", None) if vae_patcher is not None else None,
+        getattr(vae_patcher, "patches_uuid", None) if vae_patcher is not None else None,
+        type(latent_format).__name__ if latent_format is not None else None,
+        getattr(latent_format, "scale_factor", None) if latent_format is not None else None,
+    )
 
 
 def _adapter_memory(entries, dtype):
@@ -515,7 +578,7 @@ class SnapRef:
 
     def __init__(self, model, clip, vae, images, path, mode="char", megapixels=1.0, strength=1.0, fidelity=1.0, *,
                  style_images=None, style_megapixels=1.0, style_strength=1.0, style_fidelity=1.0,
-                 two_characters=False):
+                 two_characters=False, snapref_cache_max=DEFAULT_SNAPREF_CACHE_MAX):
         self.adapter = _Adapter(path, model)
         self.two_characters = bool(two_characters)
         self.mode = duo_mode(mode, self.two_characters) if images and strength > 0 else mode
@@ -527,6 +590,12 @@ class SnapRef:
         self.style_refs = []
         self.buffers = {}
         self.style_buffers = {}
+        cache_max = normalize_snapref_cache_max(snapref_cache_max)
+        if cache_max <= 0:
+            clear_ref_latent_cache()
+        else:
+            hook_memory_release()
+            _trim_ref_latent_cache(cache_max)
         if images and strength > 0:
             if self.mode in DUO_MODES:
                 self.adapter.check_mode(self.mode, path)
@@ -541,9 +610,12 @@ class SnapRef:
             for slot, slot_images in images.items():
                 self.refs[slot] = []
                 for index, image in enumerate(slot_images if isinstance(slot_images, list) else [slot_images]):
-                    latent, width, height = self._encode_image_latent(model, vae, image, megapixels)
+                    latent, width, height, cached = self._encode_image_latent_cached(
+                        model, vae, image, megapixels, cache_max=cache_max,
+                    )
                     self.refs[slot].append(latent)
-                    print(f"[SnapRef] Reference region={slot}, image={index + 1}, size={width}x{height}, mode={self.mode}")
+                    suffix = ", cached" if cached else ""
+                    print(f"[SnapRef] Reference region={slot}, image={index + 1}, size={width}x{height}, mode={self.mode}{suffix}")
             print(f"[SnapRef] Strength={strength}, Fidelity={fidelity}"
                   + (", two_characters=True" if self.mode in DUO_MODES else ""))
         if style_images and style_strength > 0:
@@ -556,16 +628,37 @@ class SnapRef:
                 weight = float(weight)
                 if weight <= 0:
                     continue
-                latent, width, height = self._encode_image_latent(model, vae, image, style_megapixels)
+                latent, width, height, cached = self._encode_image_latent_cached(
+                    model, vae, image, style_megapixels, cache_max=cache_max,
+                )
                 self.style_refs.append((latent, weight))
-                print(f"[SnapRef] Style reference image={index + 1}, size={width}x{height}, weight={weight}, mode=style")
+                suffix = ", cached" if cached else ""
+                print(f"[SnapRef] Style reference image={index + 1}, size={width}x{height}, weight={weight}, mode=style{suffix}")
             if self.style_refs:
                 print(f"[SnapRef] Style strength={style_strength}, fidelity={style_fidelity}, count={len(self.style_refs)}")
         self.cond = clip.encode_from_tokens_scheduled(clip.tokenize(""))[0]
 
     @staticmethod
-    def _encode_image_latent(model, vae, image, megapixels):
-        pixels = image[:1].movedim(-1, 1)
+    def _encode_image_latent_cached(model, vae, image, megapixels, *, cache_max=DEFAULT_SNAPREF_CACHE_MAX):
+        limit = normalize_snapref_cache_max(cache_max)
+        sample = image[:1]
+        cache_key = None
+        if limit > 0:
+            raw = sample.detach().cpu().contiguous().numpy().tobytes()
+            digest = hashlib.blake2b(raw, digest_size=16).hexdigest()
+            cache_key = (
+                digest,
+                tuple(sample.shape),
+                str(sample.dtype),
+                round(float(megapixels), 6),
+                _ref_vae_signature(model, vae),
+            )
+            with _REF_LATENT_CACHE_LOCK:
+                cached = _REF_LATENT_CACHE.get(cache_key)
+                if cached is not None:
+                    _REF_LATENT_CACHE.move_to_end(cache_key)
+                    return cached[0], cached[1], cached[2], True
+        pixels = sample.movedim(-1, 1)
         h, w = pixels.shape[-2:]
         scale = min(1.0, (megapixels * 1024 * 1024 / (w * h)) ** 0.5)
         width, height = max(16, int(w * scale) // 16 * 16), max(16, int(h * scale) // 16 * 16)
@@ -573,7 +666,21 @@ class SnapRef:
         latent = vae.encode(pixels[..., :3])
         if latent.ndim == 4:
             latent = latent.unsqueeze(2)
-        return model.get_model_object("process_latent_in")(latent).cpu(), width, height
+        result = model.get_model_object("process_latent_in")(latent).detach().cpu()
+        if cache_key is not None:
+            with _REF_LATENT_CACHE_LOCK:
+                _REF_LATENT_CACHE[cache_key] = (result, width, height)
+                _REF_LATENT_CACHE.move_to_end(cache_key)
+                while len(_REF_LATENT_CACHE) > limit:
+                    _REF_LATENT_CACHE.popitem(last=False)
+        return result, width, height, False
+
+    @classmethod
+    def _encode_image_latent(cls, model, vae, image, megapixels, *, cache_max=DEFAULT_SNAPREF_CACHE_MAX):
+        latent, width, height, _ = cls._encode_image_latent_cached(
+            model, vae, image, megapixels, cache_max=cache_max,
+        )
+        return latent, width, height
 
     @property
     def has_style(self):

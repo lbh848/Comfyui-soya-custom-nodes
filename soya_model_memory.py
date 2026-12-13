@@ -20,6 +20,52 @@ _SAMPLING_WRAPPER_KEY = "soya_sequential_offload"
 _OBSERVED_PEAK_VRAM_LIMIT = 64
 _OBSERVED_PEAK_VRAM: "OrderedDict[object, int]" = OrderedDict()
 
+SNAPREF_CACHE_MAX_KEY = "workflow.snapref_cache_max"
+DEFAULT_SNAPREF_CACHE_MAX = 40
+MAX_SNAPREF_CACHE_MAX = 128
+
+
+def normalize_snapref_cache_max(value, default: int = DEFAULT_SNAPREF_CACHE_MAX) -> int:
+    """Normalize ``workflow.snapref_cache_max`` into ``[0, MAX_SNAPREF_CACHE_MAX]``."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float) and value.is_integer():
+        parsed = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        try:
+            parsed = int(text)
+        except ValueError:
+            return default
+    else:
+        return default
+    return max(0, min(MAX_SNAPREF_CACHE_MAX, parsed))
+
+
+def resolve_snapref_cache_max(payload, default: int = DEFAULT_SNAPREF_CACHE_MAX) -> int:
+    """Read SnapRef reference cache limit from MOSS or V2 illustration JSON payload."""
+    if not isinstance(payload, dict):
+        return default
+    workflow = payload.get("workflow")
+    if isinstance(workflow, dict):
+        reference = workflow.get("reference")
+        if isinstance(reference, dict) and "cache_max" in reference:
+            return normalize_snapref_cache_max(reference.get("cache_max"), default=default)
+    fields = payload.get("fields")
+    if isinstance(fields, dict):
+        snapref = fields.get("SNAPREF")
+        if isinstance(snapref, dict) and "cache_max" in snapref:
+            return normalize_snapref_cache_max(snapref.get("cache_max"), default=default)
+    if isinstance(workflow, dict) and "snapref_cache_max" in workflow:
+        return normalize_snapref_cache_max(workflow.get("snapref_cache_max"), default=default)
+    if isinstance(fields, dict) and SNAPREF_CACHE_MAX_KEY in fields:
+        return normalize_snapref_cache_max(fields.get(SNAPREF_CACHE_MAX_KEY), default=default)
+    return default
+
 
 class PhaseIO:
     """Apply a phase at each actual encoder/decoder call inside a composite node."""

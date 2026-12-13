@@ -755,6 +755,7 @@ class SoyaFirstSampler_mdsoya:
         _style_reference_settings=None,
         _sequential_offload=False,
         _nag_config=None,
+        _snapref_cache_max=None,
     ):
         try:
             snapref_two_characters = False
@@ -824,6 +825,7 @@ class SoyaFirstSampler_mdsoya:
                     has_style=style_active,
                     needs_duo=two_characters,
                 )
+                cache_kwargs = {"snapref_cache_max": _snapref_cache_max} if _snapref_cache_max is not None else {}
                 if style_active:
                     snapref = SnapRef(
                         model, clip, vae, images, model_path,
@@ -834,11 +836,13 @@ class SoyaFirstSampler_mdsoya:
                         style_strength=style_strength,
                         style_fidelity=float(style_settings.get("fidelity", 1.0)),
                         two_characters=two_characters,
+                        **cache_kwargs,
                     )
                 else:
                     snapref = SnapRef(model, clip, vae, images, model_path,
                                       snapref_mode, snapref_megapixels, snapref_strength, snapref_fidelity,
-                                      two_characters=two_characters)
+                                      two_characters=two_characters,
+                                      **cache_kwargs)
             elif snapref_enabled and snapref_strength > 0:
                 print("[SnapRef] No representative images available; keeping existing sampler behavior")
             if not payload["enable"]:

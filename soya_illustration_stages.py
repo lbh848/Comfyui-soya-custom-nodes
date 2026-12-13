@@ -51,15 +51,19 @@ def _snapref(model, clip, vae, images, settings, style_images=None, style_settin
         style_active,
         needs_duo=two_characters,
     )
+    snapref_cache_max = settings.get("snapref_cache_max")
+    cache_kwargs = {"snapref_cache_max": snapref_cache_max} if snapref_cache_max is not None else {}
     if not style_active:
         if two_characters:
             return SnapRef(model, clip, vae, images, path,
                            settings.get("mode", "char"), float(settings.get("megapixels", 1.0)),
                            strength, float(settings.get("fidelity", 1.0)),
-                           two_characters=True)
+                           two_characters=True,
+                           **cache_kwargs)
         return SnapRef(model, clip, vae, images, path,
                        settings.get("mode", "char"), float(settings.get("megapixels", 1.0)),
-                       strength, float(settings.get("fidelity", 1.0)))
+                       strength, float(settings.get("fidelity", 1.0)),
+                       **cache_kwargs)
     return SnapRef(
         model, clip, vae, images if char_active else {}, path,
         settings.get("mode", "char"), float(settings.get("megapixels", 1.0)),
@@ -69,6 +73,7 @@ def _snapref(model, clip, vae, images, settings, style_images=None, style_settin
         style_strength=style_strength,
         style_fidelity=float(style_settings.get("fidelity", 1.0)),
         two_characters=two_characters,
+        **cache_kwargs,
     )
 
 
