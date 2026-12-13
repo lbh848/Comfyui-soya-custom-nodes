@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import threading
 import traceback
 from collections import OrderedDict
@@ -28,12 +29,21 @@ from .soya_model_memory import DEFAULT_SNAPREF_CACHE_MAX, normalize_snapref_cach
 
 _REF_LATENT_CACHE_LOCK = threading.RLock()
 _REF_LATENT_CACHE: "OrderedDict[tuple, tuple[torch.Tensor, int, int]]" = OrderedDict()
+_ADAPTER_CACHE_LOCK = threading.RLock()
+_ADAPTER_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
+_ADAPTER_CACHE_MAX = 4
 
 
 def clear_ref_latent_cache() -> None:
     """Discard cached CPU reference VAE latents."""
     with _REF_LATENT_CACHE_LOCK:
         _REF_LATENT_CACHE.clear()
+
+
+def clear_adapter_cache() -> None:
+    """Discard cached CPU SnapRef adapter weights and remapped patches."""
+    with _ADAPTER_CACHE_LOCK:
+        _ADAPTER_CACHE.clear()
 
 
 def _trim_ref_latent_cache(max_entries: int) -> None:
@@ -63,6 +73,7 @@ def hook_memory_release() -> bool:
 
     def wrapped(*args, _orig=orig, **kwargs):
         clear_ref_latent_cache()
+        clear_adapter_cache()
         return _orig(*args, **kwargs)
 
     wrapped._soya_snapref_hooked = True
@@ -185,39 +196,101 @@ def resolve_snapref_model_path(resolve_lora_path, char_model=DEFAULT_SNAPREF_MOD
     return resolve_lora_path(ordered[0])
 
 
+def _adapter_cache_key(path, model):
+    try:
+        resolved = os.path.realpath(path)
+        st = os.stat(resolved)
+        file_sig = (resolved, st.st_mtime_ns, st.st_size)
+    except (OSError, TypeError, ValueError):
+        return None
+    inner_model = getattr(model, "model", None)
+    dit = getattr(inner_model, "diffusion_model", None)
+    blocks = getattr(dit, "blocks", None)
+    try:
+        n_blocks = len(blocks) if blocks is not None else None
+    except Exception:
+        n_blocks = None
+    model_config = getattr(inner_model, "model_config", None)
+    unet_config = getattr(model_config, "unet_config", None)
+    image_model = str(unet_config.get("image_model", "")).strip().lower() if isinstance(unet_config, dict) else ""
+    return (
+        file_sig,
+        type(dit).__qualname__ if dit is not None else None,
+        n_blocks,
+        getattr(dit, "model_channels", None) if dit is not None else None,
+        image_model,
+        id(comfy.sd.load_lora_for_models),
+    )
+
+
 class _Adapter:
     def __init__(self, path, model):
-        tensors = load_file(path)
-        with safe_open(path, "pt") as handle:
-            metadata = handle.metadata() or {}
-        self.meta = json.loads(metadata.get("snapref") or metadata.get("anima_ref_kv") or "{}")
-        if self.meta.get("format") and self.meta.get("format") != "anima_ref_kv/1":
-            raise ValueError(f"{path} is not an anima_ref_kv/1 adapter (got {self.meta.get('format')!r})")
-        self.ref_t = int(self.meta.get("ref_t", 10))
-        self.modes = list(self.meta.get("modes", ["cs"]))
-        self.mode_embed = tensors.get("anima_ref_kv.mode_embed")
-        streams = {"ref": {}, "tgt": {}}
-        for key in tensors:
-            if not key.endswith(".lora_down"):
-                continue
-            root = key[:-len("lora_down")]
-            _, stream, name = root[:-1].split(".", 2)
-            target = "diffusion_model." + name
-            for source, suffix in (("lora_down", "lora_down.weight"), ("lora_up", "lora_up.weight")):
-                streams[stream][target + "." + suffix] = self._dequant(tensors, root + source)
-            streams[stream][target + ".alpha"] = tensors[root + "alpha"]
-        self.patches = {}
-        for stream, state in streams.items():
-            # Both streams use the same installed 28->40 remapper as character
-            # LoRAs. Never put the original 28 layer indices on a 40 layer DiT.
-            self.patches[stream] = self._map_lora_state(model, state, f"{stream} ({path})")
-        self.branches = self._load_branches(path, model, tensors)
+        cache_key = _adapter_cache_key(path, model)
+        cached = None
+        if cache_key is not None:
+            with _ADAPTER_CACHE_LOCK:
+                cached = _ADAPTER_CACHE.get(cache_key)
+                if cached is not None:
+                    _ADAPTER_CACHE.move_to_end(cache_key)
+        if cached is None:
+            tensors = load_file(path)
+            with safe_open(path, "pt") as handle:
+                metadata = handle.metadata() or {}
+            meta = json.loads(metadata.get("snapref") or metadata.get("anima_ref_kv") or "{}")
+            if meta.get("format") and meta.get("format") != "anima_ref_kv/1":
+                raise ValueError(f"{path} is not an anima_ref_kv/1 adapter (got {meta.get('format')!r})")
+            self.meta = meta
+            ref_t = int(meta.get("ref_t", 10))
+            modes = list(meta.get("modes", ["cs"]))
+            mode_embed = tensors.get("anima_ref_kv.mode_embed")
+            streams = {"ref": {}, "tgt": {}}
+            for key in tensors:
+                if not key.endswith(".lora_down"):
+                    continue
+                root = key[:-len("lora_down")]
+                _, stream, name = root[:-1].split(".", 2)
+                target = "diffusion_model." + name
+                for source, suffix in (("lora_down", "lora_down.weight"), ("lora_up", "lora_up.weight")):
+                    streams[stream][target + "." + suffix] = self._dequant(tensors, root + source)
+                streams[stream][target + ".alpha"] = tensors[root + "alpha"]
+            patches = {}
+            for stream, state in streams.items():
+                # Both streams use the same installed 28->40 remapper as character
+                # LoRAs. Never put the original 28 layer indices on a 40 layer DiT.
+                patches[stream] = self._map_lora_state(model, state, f"{stream} ({path})")
+            branches = self._load_branches(path, model, tensors)
+            branch_summary = ", ".join(f"{name}:{len(branch['patches'])}" for name, branch in branches.items())
+            cached = {
+                "meta": meta,
+                "ref_t": ref_t,
+                "modes": modes,
+                "mode_embed": mode_embed,
+                "patches": patches,
+                "branches": branches,
+                "branch_summary": branch_summary,
+            }
+            if cache_key is not None:
+                hook_memory_release()
+                with _ADAPTER_CACHE_LOCK:
+                    _ADAPTER_CACHE[cache_key] = cached
+                    _ADAPTER_CACHE.move_to_end(cache_key)
+                    while len(_ADAPTER_CACHE) > _ADAPTER_CACHE_MAX:
+                        _ADAPTER_CACHE.popitem(last=False)
+            print(f"[SnapRef] Loaded {path}: ref_layers={len(patches['ref'])}, target_layers={len(patches['tgt'])}"
+                  + (f", branches=[{branch_summary}]" if branch_summary else ""))
+        else:
+            branch_summary = cached["branch_summary"]
+            print(f"[SnapRef] Loaded {path} (cached): ref_layers={len(cached['patches']['ref'])}, target_layers={len(cached['patches']['tgt'])}"
+                  + (f", branches=[{branch_summary}]" if branch_summary else ""))
+        self.meta = cached["meta"]
+        self.ref_t = cached["ref_t"]
+        self.modes = cached["modes"]
+        self.mode_embed = cached["mode_embed"]
+        self.patches = cached["patches"]
+        self.branches = cached["branches"]
         self.device_adapters = {}
         self.cache = {}
         self.style_cache = {}
-        branch_summary = ", ".join(f"{name}:{len(branch['patches'])}" for name, branch in self.branches.items())
-        print(f"[SnapRef] Loaded {path}: ref_layers={len(self.patches['ref'])}, target_layers={len(self.patches['tgt'])}"
-              + (f", branches=[{branch_summary}]" if branch_summary else ""))
 
     @staticmethod
     def _map_lora_state(model, state, label):
@@ -412,7 +485,7 @@ def _encode_reference(adapter, dit, ref, context, target_hw, mode, record):
             setattr(owner, name, value)
 
 
-def _masked_reference_attention(original, references, weights, flags, strength, q, k, v, transformer_options=None, preferred_attention=None, fidelity=1.0, style_reference=None, style_fidelity=1.0):
+def _masked_reference_attention(original, references, weights, flags, strength, q, k, v, transformer_options=None, preferred_attention=None, fidelity=1.0, style_reference=None, style_fidelity=1.0, slot_indices=None):
     """Each query reads only its region's reference K/V, plus optional global style K/V.
 
     Target self-attention stays global. Blend reference deltas with the same
@@ -423,6 +496,58 @@ def _masked_reference_attention(original, references, weights, flags, strength, 
 
     if isinstance(q, AttentionTensorContainer):
         q, k, v = q.take(), k.take(), v.take()
+
+    options = transformer_options or {}
+    if not references and style_reference is None:
+        return original(q, k, v, transformer_options=options, preferred_attention=preferred_attention)
+
+    batch = q.shape[0] // len(flags)
+    chunk_modes = [
+        (
+            style_reference is not None and (flag == 0 or style_fidelity < 1.0),
+            bool(references) and (flag == 0 or fidelity < 1.0),
+        )
+        for flag in flags
+    ]
+    if not any(use_style or use_char for use_style, use_char in chunk_modes):
+        return original(q, k, v, transformer_options=options, preferred_attention=preferred_attention)
+
+    style_k = style_v = style_biases = style_spans = None
+    grouped_style = None
+    if style_reference is not None:
+        if len(style_reference) == 4:
+            style_k, style_v, style_biases, style_spans = style_reference
+        else:
+            style_k, style_v, style_biases = style_reference
+        if style_spans is not None:
+            by_bias = {}
+            bias_order = []
+            total_style = style_k.shape[1]
+            for start, end, base_bias in style_spans:
+                if start >= end:
+                    continue
+                if base_bias not in by_bias:
+                    by_bias[base_bias] = []
+                    bias_order.append(base_bias)
+                ranges = by_bias[base_bias]
+                if ranges and ranges[-1][1] == start:
+                    ranges[-1] = (ranges[-1][0], end)
+                else:
+                    ranges.append((start, end))
+            grouped_style = []
+            for base_bias in bias_order:
+                ranges = by_bias[base_bias]
+                if len(ranges) == 1:
+                    start, end = ranges[0]
+                    gk = style_k if (start == 0 and end == total_style) else style_k[:, start:end]
+                    gv = style_v if (start == 0 and end == total_style) else style_v[:, start:end]
+                else:
+                    gk = torch.cat([style_k[:, s:e] for s, e in ranges], dim=1)
+                    gv = torch.cat([style_v[:, s:e] for s, e in ranges], dim=1)
+                if gk.dtype != q.dtype:
+                    gk = gk.to(q.dtype)
+                    gv = gv.to(q.dtype)
+                grouped_style.append((gk, gv, base_bias))
 
     def _lse_attn(qh, kh, vh):
         if not (qh.is_cuda and qh.dtype in (torch.float16, torch.bfloat16)):
@@ -440,136 +565,171 @@ def _masked_reference_attention(original, references, weights, flags, strength, 
         o, l = _lse_attn(qh.transpose(0, 1).reshape(1, hh, n * ss, dd), kr, vr)
         return o.reshape(hh, n, ss, dd).transpose(0, 1), l.reshape(hh, n, ss, 1).transpose(0, 1)
 
-    def _fused_biased_attn(query, kt, vt, ref_groups):
-        """Merge target K/V and biased reference K/V groups via fused LSE kernels without dense masks."""
-        n, ss = query.shape[:2]
-        qh = query.transpose(1, 2)
-        zero = [(rk, rv) for rk, rv, b in ref_groups if b == 0.0]
-        biased = [(rk, rv, b) for rk, rv, b in ref_groups if b != 0.0]
-        if zero:
-            k0 = torch.cat([rk.expand(n, -1, -1, -1).to(query.dtype) for rk, _ in zero] + [kt], dim=1)
-            v0 = torch.cat([rv.expand(n, -1, -1, -1).to(query.dtype) for _, rv in zero] + [vt], dim=1)
-        else:
-            k0, v0 = kt, vt
-        out, total = _lse_attn(qh, k0.transpose(1, 2), v0.transpose(1, 2))
-        for rk, rv, b in biased:
-            o, l = _lse_shared(qh, rk.to(query.dtype).transpose(1, 2), rv.to(query.dtype).transpose(1, 2))
-            l = l + b
-            new = torch.logaddexp(total, l)
-            out = out * torch.exp(total - new) + o * torch.exp(l - new)
-            total = new
-        return out.to(query.dtype).transpose(1, 2).reshape(n, ss, -1)
+    def _merge_lse(out_a, lse_a, out_b, lse_b):
+        new_lse = torch.logaddexp(lse_a, lse_b)
+        merged = out_a * torch.exp(lse_a - new_lse) + out_b * torch.exp(lse_b - new_lse)
+        return merged, new_lse
 
-    options = transformer_options or {}
-    original_out = original(q, k, v, transformer_options=options, preferred_attention=preferred_attention)
-    result = original_out.clone()
-    batch = q.shape[0] // len(flags)
-    for chunk, flag in enumerate(flags):
+    def _slot_plan(slot):
+        if slot_indices is not None:
+            return slot_indices.get(slot)
+        indices = torch.nonzero(weights[slot] > 0, as_tuple=False).flatten()
+        if indices.numel() == 0:
+            return None
+        is_full = indices.numel() == q.shape[1]
+        slot_w = weights[slot].reshape(1, -1, 1) if is_full else weights[slot, indices].reshape(1, -1, 1)
+        return indices, slot_w, is_full
+
+    seq_len = q.shape[1]
+    out_dim = q.shape[2] * q.shape[3]
+    can_fuse = q.is_cuda and q.dtype in (torch.float16, torch.bfloat16) and (style_reference is None or grouped_style is not None)
+    want_fused = can_fuse and any(
+        use_char or (use_style and any(base_bias + (_math.log(max(1.0 - style_fidelity, 1e-6)) if flag != 0 else 0.0) != 0.0 for _, _, base_bias in grouped_style))
+        for flag, (use_style, use_char) in zip(flags, chunk_modes)
+    )
+
+    if want_fused:
+        try:
+            qh_all = q.transpose(1, 2)
+            target_out_all, target_lse_all = _lse_attn(qh_all, k.transpose(1, 2), v.transpose(1, 2))
+            result = None if len(flags) == 1 else torch.empty((q.shape[0], seq_len, out_dim), device=q.device, dtype=q.dtype)
+            for chunk, (flag, (use_style, use_char)) in enumerate(zip(flags, chunk_modes)):
+                sl = slice(chunk * batch, (chunk + 1) * batch)
+                base_out_h = target_out_all[sl]
+                base_lse_h = target_lse_all[sl]
+                if not use_style and not use_char:
+                    chunk_res = base_out_h.to(q.dtype).transpose(1, 2).reshape(batch, seq_len, out_dim)
+                    if result is None:
+                        return chunk_res
+                    result[sl] = chunk_res
+                    continue
+                qh_sl = qh_all[sl]
+                if use_style:
+                    style_extra = _math.log(max(1.0 - style_fidelity, 1e-6)) if flag != 0 else 0.0
+                    for gk, gv, base_bias in grouped_style:
+                        o_s, l_s = _lse_shared(qh_sl, gk.transpose(1, 2), gv.transpose(1, 2))
+                        bias_val = base_bias + style_extra
+                        if bias_val != 0.0:
+                            l_s = l_s + bias_val
+                        base_out_h, base_lse_h = _merge_lse(base_out_h, base_lse_h, o_s, l_s)
+                chunk_res = base_out_h.to(q.dtype).transpose(1, 2).reshape(batch, seq_len, out_dim)
+                if use_char:
+                    reference_bias = strength + (_math.log(max(1.0 - fidelity, 1e-6)) if flag != 0 else 0.0)
+                    for slot, (ref_k, ref_v) in references.items():
+                        plan = _slot_plan(slot)
+                        if plan is None:
+                            continue
+                        indices, slot_w, is_full = plan
+                        rk = ref_k.to(q.dtype) if ref_k.dtype != q.dtype else ref_k
+                        rv = ref_v.to(q.dtype) if ref_v.dtype != q.dtype else ref_v
+                        slot_w = slot_w.to(q.dtype) if slot_w.dtype != q.dtype else slot_w
+                        if is_full:
+                            o_r, l_r = _lse_shared(qh_sl, rk.transpose(1, 2), rv.transpose(1, 2))
+                            if reference_bias != 0.0:
+                                l_r = l_r + reference_bias
+                            delta_h = (o_r - base_out_h) * torch.sigmoid(l_r - base_lse_h)
+                            delta = delta_h.to(q.dtype).transpose(1, 2).reshape(batch, seq_len, out_dim)
+                            chunk_res = chunk_res + delta * slot_w
+                        else:
+                            q_sub_h = qh_sl.index_select(2, indices)
+                            o_r, l_r = _lse_shared(q_sub_h, rk.transpose(1, 2), rv.transpose(1, 2))
+                            if reference_bias != 0.0:
+                                l_r = l_r + reference_bias
+                            base_o_sub = base_out_h.index_select(2, indices)
+                            base_l_sub = base_lse_h.index_select(2, indices)
+                            delta_h = (o_r - base_o_sub) * torch.sigmoid(l_r - base_l_sub)
+                            delta = delta_h.to(q.dtype).transpose(1, 2).reshape(batch, -1, out_dim)
+                            chunk_res.index_add_(1, indices, delta * slot_w)
+                if result is None:
+                    return chunk_res
+                result[sl] = chunk_res
+            return result
+        except RuntimeError:
+            pass
+
+    all_use_style = all(use_style for use_style, _ in chunk_modes)
+    if all_use_style:
+        original_out = None
+        result = None if len(flags) == 1 else torch.empty((q.shape[0], seq_len, out_dim), device=q.device, dtype=q.dtype)
+    else:
+        original_out = original(q, k, v, transformer_options=options, preferred_attention=preferred_attention)
+        result = original_out.clone()
+
+    for chunk, (flag, (use_style, use_char)) in enumerate(zip(flags, chunk_modes)):
         sl = slice(chunk * batch, (chunk + 1) * batch)
-        use_style = style_reference is not None and (flag == 0 or style_fidelity < 1.0)
-        use_char = bool(references) and (flag == 0 or fidelity < 1.0)
         if not use_style and not use_char:
             continue
-        style_groups = None
         if use_style:
-            if len(style_reference) == 4:
-                style_k, style_v, style_biases, style_spans = style_reference
-            else:
-                style_k, style_v, style_biases = style_reference
-                style_spans = None
             style_extra = _math.log(max(1.0 - style_fidelity, 1e-6)) if flag != 0 else 0.0
             chunk_style_bias = style_biases + style_extra
-            if style_spans is not None:
-                style_groups = [
-                    (style_k[:, start:end], style_v[:, start:end], base_bias + style_extra)
-                    for start, end, base_bias in style_spans
-                ]
-            if bool((chunk_style_bias == 0).all()):
-                sk = style_k.expand(batch, -1, -1, -1)
-                sv = style_v.expand(batch, -1, -1, -1)
-                style_keys = torch.cat((sk, k[sl]), dim=1)
-                style_values = torch.cat((sv, v[sl]), dim=1)
+            if grouped_style is not None:
+                all_style_zero = all(base_bias + style_extra == 0.0 for _, _, base_bias in grouped_style)
+            else:
+                all_style_zero = bool((chunk_style_bias == 0).all())
+            sk = style_k.expand(batch, -1, -1, -1)
+            sv = style_v.expand(batch, -1, -1, -1)
+            style_keys = torch.cat((sk, k[sl]), dim=1)
+            style_values = torch.cat((sv, v[sl]), dim=1)
+            if all_style_zero:
                 base_out = original(q[sl], style_keys, style_values, transformer_options=options, preferred_attention=preferred_attention)
             else:
-                base_out = None
-                if style_groups is not None and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
-                    try:
-                        base_out = _fused_biased_attn(q[sl], k[sl], v[sl], style_groups)
-                    except RuntimeError:
-                        base_out = None
-                if base_out is None:
-                    sk = style_k.expand(batch, -1, -1, -1)
-                    sv = style_v.expand(batch, -1, -1, -1)
-                    style_keys = torch.cat((sk, k[sl]), dim=1)
-                    style_values = torch.cat((sv, v[sl]), dim=1)
-                    style_bias = torch.zeros(1, 1, 1, style_keys.shape[1], device=q.device, dtype=q.dtype)
-                    style_bias[..., :style_k.shape[1]] = chunk_style_bias
-                    base_out = _masked_attn_op(q[sl], style_keys, style_values, options, style_bias)
-            result[sl] = base_out
+                style_bias = torch.zeros(1, 1, 1, style_keys.shape[1], device=q.device, dtype=q.dtype)
+                style_bias[..., :style_k.shape[1]] = chunk_style_bias
+                base_out = _masked_attn_op(q[sl], style_keys, style_values, options, style_bias)
+            if result is None:
+                chunk_res = base_out.clone() if use_char else base_out
+            else:
+                result[sl] = base_out
+                chunk_res = result[sl]
         else:
             base_out = original_out[sl]
+            chunk_res = result[sl]
         if not use_char:
+            if result is None:
+                return chunk_res
             continue
         reference_bias = strength + (_math.log(max(1.0 - fidelity, 1e-6)) if flag != 0 else 0.0)
         for slot, (ref_k, ref_v) in references.items():
-            indices = torch.nonzero(weights[slot] > 0, as_tuple=False).flatten()
-            if indices.numel() == 0:
+            plan = _slot_plan(slot)
+            if plan is None:
                 continue
-            query = q[sl].index_select(1, indices)
+            indices, slot_w, is_full = plan
+            slot_w = slot_w.to(q.dtype) if slot_w.dtype != q.dtype else slot_w
+            query = q[sl] if is_full else q[sl].index_select(1, indices)
+            rk = ref_k.expand(batch, -1, -1, -1)
+            rv = ref_v.expand(batch, -1, -1, -1)
             if use_style:
-                all_zero = bool((chunk_style_bias == 0).all()) and reference_bias == 0
-                if all_zero:
-                    sk = style_k.expand(batch, -1, -1, -1)
-                    sv = style_v.expand(batch, -1, -1, -1)
-                    rk = ref_k.expand(batch, -1, -1, -1)
-                    rv = ref_v.expand(batch, -1, -1, -1)
-                    keys = torch.cat((sk, rk, k[sl]), dim=1)
-                    values = torch.cat((sv, rv, v[sl]), dim=1)
+                sk = style_k.expand(batch, -1, -1, -1)
+                sv = style_v.expand(batch, -1, -1, -1)
+                keys = torch.cat((sk, rk, k[sl]), dim=1)
+                values = torch.cat((sv, rv, v[sl]), dim=1)
+                if all_style_zero and reference_bias == 0.0:
                     attended = original(query, keys, values, transformer_options=options, preferred_attention=preferred_attention)
                 else:
-                    attended = None
-                    if style_groups is not None and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
-                        try:
-                            attended = _fused_biased_attn(query, k[sl], v[sl], [*style_groups, (ref_k, ref_v, reference_bias)])
-                        except RuntimeError:
-                            attended = None
-                    if attended is None:
-                        sk = style_k.expand(batch, -1, -1, -1)
-                        sv = style_v.expand(batch, -1, -1, -1)
-                        rk = ref_k.expand(batch, -1, -1, -1)
-                        rv = ref_v.expand(batch, -1, -1, -1)
-                        keys = torch.cat((sk, rk, k[sl]), dim=1)
-                        values = torch.cat((sv, rv, v[sl]), dim=1)
-                        bias = torch.zeros(1, 1, 1, keys.shape[1], device=q.device, dtype=q.dtype)
-                        style_len = style_k.shape[1]
-                        ref_len = ref_k.shape[1]
-                        bias[..., :style_len] = chunk_style_bias
-                        bias[..., style_len:style_len + ref_len] = reference_bias
-                        attended = _masked_attn_op(query, keys, values, options, bias)
+                    bias = torch.zeros(1, 1, 1, keys.shape[1], device=q.device, dtype=q.dtype)
+                    style_len = style_k.shape[1]
+                    ref_len = ref_k.shape[1]
+                    bias[..., :style_len] = chunk_style_bias
+                    bias[..., style_len:style_len + ref_len] = reference_bias
+                    attended = _masked_attn_op(query, keys, values, options, bias)
             else:
-                if reference_bias == 0:
-                    rk = ref_k.expand(batch, -1, -1, -1)
-                    rv = ref_v.expand(batch, -1, -1, -1)
-                    keys = torch.cat((rk, k[sl]), dim=1)
-                    values = torch.cat((rv, v[sl]), dim=1)
+                keys = torch.cat((rk, k[sl]), dim=1)
+                values = torch.cat((rv, v[sl]), dim=1)
+                if reference_bias == 0.0:
                     attended = original(query, keys, values, transformer_options=options, preferred_attention=preferred_attention)
                 else:
-                    attended = None
-                    if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
-                        try:
-                            attended = _fused_biased_attn(query, k[sl], v[sl], [(ref_k, ref_v, reference_bias)])
-                        except RuntimeError:
-                            attended = None
-                    if attended is None:
-                        rk = ref_k.expand(batch, -1, -1, -1)
-                        rv = ref_v.expand(batch, -1, -1, -1)
-                        keys = torch.cat((rk, k[sl]), dim=1)
-                        values = torch.cat((rv, v[sl]), dim=1)
-                        bias = torch.zeros(1, 1, 1, keys.shape[1], device=q.device, dtype=q.dtype)
-                        bias[..., :ref_k.shape[1]] = reference_bias
-                        attended = _masked_attn_op(query, keys, values, options, bias)
-            delta = attended - base_out.index_select(1, indices)
-            result[sl].index_add_(1, indices, delta * weights[slot, indices].reshape(1, -1, 1))
+                    bias = torch.zeros(1, 1, 1, keys.shape[1], device=q.device, dtype=q.dtype)
+                    bias[..., :ref_k.shape[1]] = reference_bias
+                    attended = _masked_attn_op(query, keys, values, options, bias)
+            if is_full:
+                chunk_res = chunk_res + (attended - base_out) * slot_w
+                if result is not None:
+                    result[sl] = chunk_res
+            else:
+                delta = attended - base_out.index_select(1, indices)
+                chunk_res.index_add_(1, indices, delta * slot_w)
+        if result is None:
+            return chunk_res
     return result
 
 
@@ -816,7 +976,10 @@ class SnapRef:
                     _encode_reference(self.adapter, dit, ref.to(x.device, x.dtype), context, x.shape[-2:], "style", record)
                     base_bias = math.log(max(self.style_strength * weight, 1e-6))
                     biases[..., offset:offset + count] = base_bias
-                    spans.append((offset, offset + count, base_bias))
+                    if spans and spans[-1][1] == offset and spans[-1][2] == base_bias:
+                        spans[-1] = (spans[-1][0], offset + count, base_bias)
+                    else:
+                        spans.append((offset, offset + count, base_bias))
                     offset += count
                 self.adapter.style_cache[key] = [
                     None if block is None else (block[0], block[1], biases, spans)

@@ -259,6 +259,17 @@ def _diffusion_wrapper(executor, *args, **kwargs):
                 partial(runtime.layer_hook, entries, weights, lengths, ref_row_idx, has_ref_rows),
                 with_kwargs=True,
             ))
+        slot_indices = None
+        if references:
+            seq_len = weights.shape[1]
+            slot_indices = {}
+            for slot in references:
+                idx = torch.nonzero(weights[slot] > 0, as_tuple=False).flatten()
+                if idx.numel() == 0:
+                    continue
+                is_full = idx.numel() == seq_len
+                slot_w = weights[slot].reshape(1, -1, 1) if is_full else weights[slot, idx].reshape(1, -1, 1)
+                slot_indices[slot] = (idx, slot_w, is_full)
         for index, block in enumerate(dit.blocks):
             attention = block.cross_attn
             attention_ops.append((attention, attention.attn_op))
@@ -274,6 +285,7 @@ def _diffusion_wrapper(executor, *args, **kwargs):
                     fidelity=runtime.snapref.fidelity,
                     style_reference=block_style_ref,
                     style_fidelity=runtime.snapref.style_fidelity,
+                    slot_indices=slot_indices,
                 )
         args = list(args)
         if len(args) > 2:
