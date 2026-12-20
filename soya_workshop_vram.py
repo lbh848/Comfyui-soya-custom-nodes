@@ -1,0 +1,1851 @@
+"""Bidirectional single-copy VRAM <-> RAM unit swap manager for ComfyUI.
+
+Activated exclusively when the runtime profile launches ComfyUI with
+``SOYA_VRAM_MANAGER=workshop_beta`` (and ``--disable-dynamic-vram``).
+Zero hooks or CUDA streams are installed in DynamicVRAM or legacy modes.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from functools import wraps
+import gc
+import logging
+import os
+import threading
+import weakref
+from typing import Any
+
+LOGGER = logging.getLogger(__name__)
+
+SOYA_VRAM_MANAGER_ENV_KEY = "SOYA_VRAM_MANAGER"
+WORKSHOP_VRAM_MODE = "workshop_beta"
+
+_MIB = 1024 * 1024
+_GIB = 1024 * 1024 * 1024
+_SMALL_MODULE_MAX_BYTES = 64 * 1024
+_BLOCK_MIN_BYTES = 4 * _MIB
+_PACK_TARGET_BYTES = 128 * _MIB
+_LARGE_CPU_EMBEDDING_MIN_BYTES = 128 * _MIB
+_LARGE_LAZY_HEAD_MIN_BYTES = 128 * _MIB
+_MAX_PINNED_BYTES_CAP = 3 * _GIB
+_MAX_PINNED_RAM_FRACTION = 0.15
+_MIN_AVAILABLE_RAM_FOR_PIN_BYTES = int(2.5 * _GIB)
+_MIN_AVAILABLE_RAM_FOR_KEEP_PATCHED_BYTES = 3 * _GIB
+_MIN_WEIGHT_BUDGET_BYTES = 512 * _MIB
+_OOM_BACKOFF_STEP_BYTES = 512 * _MIB
+_PREFETCH_EXTRA_MARGIN_BYTES = 256 * _MIB
+_EVICT_SYNC_MARGIN_BYTES = 128 * _MIB
+_MIN_PIN_TENSOR_BYTES = 64 * 1024
+
+_INSTALLED = False
+_ENABLED = False
+_ENGINE: "BidirectionalSwapEngine | None" = None
+_INSTALL_LOCK = threading.RLock()
+
+_QuantizedTensor: Any = None
+try:
+    from comfy_kitchen.tensor.base import QuantizedTensor as _QT
+
+    _QuantizedTensor = _QT
+except Exception:
+    _QuantizedTensor = None
+
+
+def is_enabled() -> bool:
+    """Return True when the workshop bidirectional VRAM manager is active."""
+    return _ENABLED and _ENGINE is not None
+
+
+def _available_system_ram() -> int | None:
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().available)
+    except Exception:
+        return None
+
+
+def _total_system_ram() -> int:
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().total)
+    except Exception:
+        return 0
+
+
+def _is_quantized_tensor(tensor: Any) -> bool:
+    return _QuantizedTensor is not None and isinstance(tensor, _QuantizedTensor)
+
+
+def _extract_inners(
+    tensor: Any,
+) -> tuple[dict[str, Any], dict[str, Any] | None, tuple[int, ...] | None, tuple[int, ...] | None]:
+    """Extract underlying raw tensors for plain ``Tensor`` or ``QuantizedTensor``."""
+    if _is_quantized_tensor(tensor):
+        _, ctx = tensor.__tensor_flatten__()
+        inners: dict[str, Any] = {"_qdata": tensor._qdata}
+        for field_name, attr_name in ctx.get("tensor_fields", {}).items():
+            value = getattr(tensor._params, field_name, None)
+            if value is not None and hasattr(value, "nbytes"):
+                inners[attr_name] = value
+        return inners, ctx, tuple(tensor.size()), tuple(tensor.stride())
+    return {"_raw": tensor}, None, None, None
+
+
+def _tensor_nbytes(tensor: Any) -> int:
+    inners, _, _, _ = _extract_inners(tensor)
+    total = 0
+    for inner in inners.values():
+        if inner is not None and not getattr(inner, "is_meta", False):
+            total += int(inner.nbytes)
+    return total
+
+
+def _tensor_device(tensor: Any):
+    inners, _, _, _ = _extract_inners(tensor)
+    for inner in inners.values():
+        if inner is not None:
+            return inner.device
+    return tensor.device
+
+
+def _tensor_is_meta(tensor: Any) -> bool:
+    inners, _, _, _ = _extract_inners(tensor)
+    return any(getattr(inner, "is_meta", False) for inner in inners.values())
+
+
+def _module_direct_bytes(module: Any) -> int:
+    total = 0
+    seen: set[int] = set()
+    for param in module._parameters.values():
+        if param is None or id(param) in seen or _tensor_is_meta(param):
+            continue
+        seen.add(id(param))
+        total += _tensor_nbytes(param)
+    for buf in module._buffers.values():
+        if buf is None or id(buf) in seen or _tensor_is_meta(buf):
+            continue
+        seen.add(id(buf))
+        total += _tensor_nbytes(buf)
+    return total
+
+
+def _module_tree_bytes(module: Any) -> int:
+    total = 0
+    seen: set[int] = set()
+    for sub in module.modules():
+        for param in sub._parameters.values():
+            if param is None or id(param) in seen or _tensor_is_meta(param):
+                continue
+            seen.add(id(param))
+            total += _tensor_nbytes(param)
+        for buf in sub._buffers.values():
+            if buf is None or id(buf) in seen or _tensor_is_meta(buf):
+                continue
+            seen.add(id(buf))
+            total += _tensor_nbytes(buf)
+    return total
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    import torch
+
+    oom_cls = getattr(torch, "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    return "out of memory" in str(exc).lower()
+
+
+def _normalize_device(device: Any):
+    import torch
+
+    if device is None:
+        return None
+    if isinstance(device, torch.device):
+        return device
+    return torch.device(device)
+
+
+@dataclass
+class _TensorSlot:
+    module: Any
+    kind: str  # "param" | "buffer"
+    attr_name: str
+    full_key: str
+
+
+@dataclass
+class _TensorEntry:
+    slots: list[_TensorSlot]
+    nbytes: int
+
+
+@dataclass
+class _SwapUnit:
+    unit_id: int
+    kind: str  # "resident_small" | "block" | "pack" | "lazy" | "cpu_only"
+    order_index: int
+    root_module: Any | None = None
+    entries: list[_TensorEntry] = field(default_factory=list)
+    modules: list[Any] = field(default_factory=list)
+    patch_keys: set[str] = field(default_factory=set)
+    nbytes: int = 0
+    location: str = "cpu"  # "gpu" | "cpu" | "cpu_only"
+    pinned_bytes: int = 0
+    ready_event: Any = None
+    pending_release: list[tuple[Any, list[Any], int]] = field(default_factory=list)
+    patched_uuid: Any = None
+    hook_handles: list[Any] = field(default_factory=list)
+
+    def current_tensor(self, entry: _TensorEntry) -> Any | None:
+        slot = entry.slots[0]
+        if slot.kind == "param":
+            return slot.module._parameters.get(slot.attr_name)
+        return slot.module._buffers.get(slot.attr_name)
+
+    def assign_tensor(self, entry: _TensorEntry, value: Any) -> None:
+        import torch
+
+        for slot in entry.slots:
+            if slot.kind == "param":
+                if isinstance(value, torch.nn.Parameter):
+                    param = value
+                else:
+                    param = torch.nn.Parameter(value, requires_grad=False)
+                slot.module._parameters[slot.attr_name] = param
+            else:
+                slot.module._buffers[slot.attr_name] = value
+
+
+class _SwapModelState:
+    def __init__(self, real_model: Any, engine: "BidirectionalSwapEngine") -> None:
+        self.real_model = weakref.ref(real_model)
+        self.engine = engine
+        self.model_name = real_model.__class__.__name__
+        self.units: list[_SwapUnit] = []
+        self.block_units: list[_SwapUnit] = []
+        self.resident_small_unit: _SwapUnit | None = None
+        self.pack_units: list[_SwapUnit] = []
+        self.lazy_units: list[_SwapUnit] = []
+        self.cpu_only_units: list[_SwapUnit] = []
+        self.module_to_unit: dict[int, _SwapUnit] = {}
+        self.key_to_unit: dict[str, _SwapUnit] = {}
+        self.recently_finished: list[_SwapUnit] = []
+        self.active_unit: _SwapUnit | None = None
+        self.active_patcher_ref: weakref.ReferenceType[Any] | None = None
+        self.applied_patches_uuid: Any = None
+        self.gpu_bytes: int = 0
+        self.stream_budget: int = 0
+        self.streaming_hooks_active: bool = False
+        self._wrapped_embeddings: list[tuple[Any, Any, bool]] = []
+        self._decompose(real_model)
+        self.recompute_gpu_bytes()
+
+    def _decompose(self, real_model: Any) -> None:
+        import torch
+
+        module_names: dict[int, str] = {id(m): name for name, m in real_model.named_modules()}
+        claimed_modules: set[int] = set()
+        next_unit_id = 0
+        seen_tensor_ids: dict[int, tuple[_SwapUnit, _TensorEntry]] = {}
+
+        def make_unit(kind: str, root_module: Any | None = None) -> _SwapUnit:
+            nonlocal next_unit_id
+            unit = _SwapUnit(unit_id=next_unit_id, kind=kind, order_index=len(self.units), root_module=root_module)
+            next_unit_id += 1
+            self.units.append(unit)
+            if kind == "block":
+                self.block_units.append(unit)
+            elif kind == "pack":
+                self.pack_units.append(unit)
+            elif kind == "lazy":
+                self.lazy_units.append(unit)
+            elif kind == "cpu_only":
+                self.cpu_only_units.append(unit)
+            elif kind == "resident_small":
+                self.resident_small_unit = unit
+            return unit
+
+        def add_module_tensors(unit: _SwapUnit, mod: Any) -> None:
+            mod_id = id(mod)
+            if mod_id in self.module_to_unit:
+                return
+            self.module_to_unit[mod_id] = unit
+            unit.modules.append(mod)
+            mod_name = module_names.get(mod_id, "")
+            for kind, store in (("param", mod._parameters), ("buffer", mod._buffers)):
+                for attr_name, tensor in list(store.items()):
+                    if tensor is None or _tensor_is_meta(tensor):
+                        continue
+                    full_key = f"{mod_name}.{attr_name}" if mod_name else attr_name
+                    slot = _TensorSlot(module=mod, kind=kind, attr_name=attr_name, full_key=full_key)
+                    if kind == "param":
+                        unit.patch_keys.add(full_key)
+                        self.key_to_unit[full_key] = unit
+                    tid = id(tensor)
+                    if tid in seen_tensor_ids:
+                        _, existing_entry = seen_tensor_ids[tid]
+                        existing_entry.slots.append(slot)
+                        continue
+                    nbytes = _tensor_nbytes(tensor)
+                    entry = _TensorEntry(slots=[slot], nbytes=nbytes)
+                    seen_tensor_ids[tid] = (unit, entry)
+                    unit.entries.append(entry)
+                    unit.nbytes += nbytes
+
+        # 1. Identify huge Embedding tables kept on CPU via host_rows().
+        for name, mod in real_model.named_modules():
+            if id(mod) in claimed_modules:
+                continue
+            if (
+                isinstance(mod, torch.nn.Embedding)
+                and hasattr(mod, "host_rows")
+                and getattr(mod, "quant_format", None) in (None, "int8_tensorwise")
+                and _module_direct_bytes(mod) >= _LARGE_CPU_EMBEDDING_MIN_BYTES
+            ):
+                unit = make_unit("cpu_only", root_module=mod)
+                add_module_tensors(unit, mod)
+                unit.location = "cpu_only"
+                claimed_modules.add(id(mod))
+                self._wrap_cpu_embedding(mod)
+
+        # 2. Identify lazy large output heads (e.g. lm_head on Qwen3.5 text encoder).
+        for name, mod in real_model.named_modules():
+            if id(mod) in claimed_modules:
+                continue
+            leaf = name.rsplit(".", 1)[-1]
+            if leaf == "lm_head" and _module_tree_bytes(mod) >= _LARGE_LAZY_HEAD_MIN_BYTES:
+                unit = make_unit("lazy", root_module=mod)
+                for sub in mod.modules():
+                    if id(sub) in claimed_modules:
+                        continue
+                    claimed_modules.add(id(sub))
+                    add_module_tensors(unit, sub)
+
+        # 3. Identify sequential block units inside nn.ModuleList containers.
+        for _, mod in real_model.named_modules():
+            if id(mod) in claimed_modules or not isinstance(mod, torch.nn.ModuleList):
+                continue
+            if len(mod) < 2:
+                continue
+            for child in mod:
+                if id(child) in claimed_modules:
+                    continue
+                if _module_tree_bytes(child) < _BLOCK_MIN_BYTES:
+                    continue
+                unit = make_unit("block", root_module=child)
+                for sub in child.modules():
+                    if id(sub) in claimed_modules:
+                        continue
+                    claimed_modules.add(id(sub))
+                    add_module_tensors(unit, sub)
+
+        # 4. Pack remaining unclaimed modules: small (<= 64 KiB) into resident_small, others into ~128 MiB packs.
+        small_unit: _SwapUnit | None = None
+        current_pack: _SwapUnit | None = None
+        for _, mod in real_model.named_modules():
+            if id(mod) in claimed_modules:
+                continue
+            direct_bytes = _module_direct_bytes(mod)
+            if direct_bytes <= 0:
+                continue
+            claimed_modules.add(id(mod))
+            if direct_bytes <= _SMALL_MODULE_MAX_BYTES:
+                if small_unit is None:
+                    small_unit = make_unit("resident_small")
+                add_module_tensors(small_unit, mod)
+            else:
+                if current_pack is None or (current_pack.nbytes > 0 and current_pack.nbytes + direct_bytes > _PACK_TARGET_BYTES):
+                    current_pack = make_unit("pack")
+                add_module_tensors(current_pack, mod)
+
+        # Remove empty units created by aliased-only tensors.
+        self.units = [u for u in self.units if u.entries]
+        self.block_units = [u for u in self.block_units if u.entries]
+        self.pack_units = [u for u in self.pack_units if u.entries]
+        self.lazy_units = [u for u in self.lazy_units if u.entries]
+        self.cpu_only_units = [u for u in self.cpu_only_units if u.entries]
+        if self.resident_small_unit is not None and not self.resident_small_unit.entries:
+            self.resident_small_unit = None
+
+        for idx, unit in enumerate(self.units):
+            unit.order_index = idx
+            if unit.kind != "cpu_only":
+                unit.location = self._infer_unit_location(unit)
+
+        self.engine.register_state_modules(self)
+
+    def _wrap_cpu_embedding(self, module: Any) -> None:
+        orig_forward_cast = getattr(module, "forward_comfy_cast_weights", None)
+        if orig_forward_cast is None or getattr(orig_forward_cast, "_soya_workshop_cpu_emb", False):
+            return
+        orig_cast_flag = bool(getattr(module, "comfy_cast_weights", False))
+
+        @wraps(orig_forward_cast)
+        def cpu_host_rows_forward(input_ids, out_dtype=None):
+            weight = getattr(module, "weight", None)
+            if (
+                weight is not None
+                and _tensor_device(weight).type == "cpu"
+                and len(getattr(module, "weight_function", ())) == 0
+                and len(getattr(module, "bias_function", ())) == 0
+                and input_ids.device.type != "cpu"
+            ):
+                return module.host_rows(input_ids, out_dtype=out_dtype)
+            return orig_forward_cast(input_ids, out_dtype=out_dtype)
+
+        cpu_host_rows_forward._soya_workshop_cpu_emb = True
+        module.forward_comfy_cast_weights = cpu_host_rows_forward
+        module.comfy_cast_weights = True
+        self._wrapped_embeddings.append((module, orig_forward_cast, orig_cast_flag))
+
+    def _infer_unit_location(self, unit: _SwapUnit) -> str:
+        gpu_bytes = 0
+        for entry in unit.entries:
+            tensor = unit.current_tensor(entry)
+            if tensor is None or _tensor_is_meta(tensor):
+                continue
+            if _tensor_device(tensor).type == "cuda":
+                gpu_bytes += entry.nbytes
+        return "gpu" if gpu_bytes > 0 else "cpu"
+
+    def refresh_unit_slots(self, unit: _SwapUnit) -> int:
+        """Rebuild byte accounting and location for ``unit`` after external patching."""
+        old_nbytes = unit.nbytes
+        old_location = unit.location
+        total = 0
+        seen: set[int] = set()
+        gpu_found = False
+        for entry in unit.entries:
+            tensor = unit.current_tensor(entry)
+            if tensor is None or _tensor_is_meta(tensor):
+                entry.nbytes = 0
+                continue
+            tid = id(tensor)
+            entry.nbytes = _tensor_nbytes(tensor)
+            if tid not in seen:
+                seen.add(tid)
+                total += entry.nbytes
+            if _tensor_device(tensor).type == "cuda":
+                gpu_found = True
+        unit.nbytes = total
+        if unit.kind != "cpu_only":
+            unit.location = "gpu" if gpu_found else "cpu"
+        old_gpu = old_nbytes if old_location == "gpu" else 0
+        new_gpu = unit.nbytes if unit.location == "gpu" else 0
+        return new_gpu - old_gpu
+
+    def recompute_gpu_bytes(self) -> int:
+        total = 0
+        for unit in self.units:
+            if unit.kind != "cpu_only" and unit.location == "gpu":
+                total += unit.nbytes
+        self.gpu_bytes = total
+        return total
+
+    def total_cpu_bytes(self) -> int:
+        total = 0
+        for unit in self.units:
+            if unit.location != "gpu":
+                total += unit.nbytes
+        return total
+
+    def total_pinned_bytes(self) -> int:
+        total = 0
+        for unit in self.units:
+            total += unit.pinned_bytes
+            for _, _, pbytes in unit.pending_release:
+                total += pbytes
+        return total
+
+    def has_offloaded_blocks(self) -> bool:
+        return any(unit.location != "gpu" for unit in self.block_units)
+
+    def remove_streaming_hooks(self) -> None:
+        for unit in self.block_units:
+            for handle in unit.hook_handles:
+                try:
+                    handle.remove()
+                except Exception:
+                    pass
+            unit.hook_handles.clear()
+        self.streaming_hooks_active = False
+
+    def install_streaming_hooks(self, device: Any) -> None:
+        if self.streaming_hooks_active:
+            return
+        for unit in self.block_units:
+            root = unit.root_module
+            if root is None:
+                continue
+
+            def make_pre(u: _SwapUnit):
+                def _pre_hook(_mod, _args):
+                    self.engine.on_block_enter(self, u, device)
+
+                return _pre_hook
+
+            def make_post(u: _SwapUnit):
+                def _post_hook(_mod, _args, _output):
+                    self.engine.on_block_exit(self, u)
+
+                return _post_hook
+
+            unit.hook_handles.append(root.register_forward_pre_hook(make_pre(unit)))
+            unit.hook_handles.append(root.register_forward_hook(make_post(unit)))
+        self.streaming_hooks_active = True
+
+    def sync_streaming_hooks(self, device: Any) -> None:
+        if self.has_offloaded_blocks():
+            self.install_streaming_hooks(device)
+        else:
+            self.remove_streaming_hooks()
+
+    def clear_wrapped_embeddings(self) -> None:
+        for mod, orig_fn, orig_flag in self._wrapped_embeddings:
+            mod.forward_comfy_cast_weights = orig_fn
+            mod.comfy_cast_weights = orig_flag
+        self._wrapped_embeddings.clear()
+
+
+class BidirectionalSwapEngine:
+    """Owns dual CUDA streams and orchestrates single-copy VRAM <-> RAM swaps."""
+
+    def __init__(self) -> None:
+        import comfy.model_management as model_management
+
+        self._lock = threading.RLock()
+        self._streams: dict[int, tuple[Any, Any]] = {}
+        self._states: list[weakref.ReferenceType[_SwapModelState]] = []
+        self._module_registry: dict[int, tuple[weakref.ReferenceType[_SwapModelState], _SwapUnit]] = {}
+        self._total_gpu_bytes: int = 0
+        self._pinned_bytes_used: int = 0
+        self._oom_backoff_bytes: int = 0
+        self._in_hook = threading.local()
+
+        total_ram = _total_system_ram()
+        if (
+            getattr(model_management, "DISABLE_PINNED_MEMORY", False)
+            or model_management.is_integrated_gpu()
+            or total_ram <= 0
+        ):
+            self._max_pinned_bytes = 0
+        else:
+            self._max_pinned_bytes = min(int(total_ram * _MAX_PINNED_RAM_FRACTION), _MAX_PINNED_BYTES_CAP)
+
+    def _get_streams(self, device: Any) -> tuple[Any, Any]:
+        import torch
+
+        dev = _normalize_device(device)
+        idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        pair = self._streams.get(idx)
+        if pair is None:
+            pair = (torch.cuda.Stream(device=dev), torch.cuda.Stream(device=dev))
+            self._streams[idx] = pair
+        return pair
+
+    def _live_states(self) -> list[_SwapModelState]:
+        alive: list[_SwapModelState] = []
+        kept: list[weakref.ReferenceType[_SwapModelState]] = []
+        for ref in self._states:
+            state = ref()
+            if state is not None and state.real_model() is not None:
+                alive.append(state)
+                kept.append(ref)
+        self._states = kept
+        return alive
+
+    def _recompute_global_gpu_bytes(self) -> int:
+        total = 0
+        for state in self._live_states():
+            total += state.recompute_gpu_bytes()
+        self._total_gpu_bytes = total
+        return total
+
+    def register_state_modules(self, state: _SwapModelState) -> None:
+        state_ref = weakref.ref(state)
+        self._states.append(state_ref)
+        for mod_id, unit in state.module_to_unit.items():
+            self._module_registry[mod_id] = (state_ref, unit)
+
+    def get_or_create_state(self, real_model: Any) -> _SwapModelState:
+        state = getattr(real_model, "_soya_workshop_vram_state", None)
+        if isinstance(state, _SwapModelState):
+            return state
+        state = _SwapModelState(real_model, self)
+        setattr(real_model, "_soya_workshop_vram_state", state)
+        self._recompute_global_gpu_bytes()
+        return state
+
+    def _can_pin(self, nbytes: int, allow_pin: bool = True) -> bool:
+        if not allow_pin or self._max_pinned_bytes <= 0 or nbytes <= 0:
+            return False
+        if self._pinned_bytes_used + nbytes > self._max_pinned_bytes:
+            return False
+        avail = _available_system_ram()
+        if avail is not None and avail < _MIN_AVAILABLE_RAM_FOR_PIN_BYTES:
+            return False
+        return True
+
+    def _reap_unit_pending(self, unit: _SwapUnit, *, force: bool = False) -> bool:
+        if not unit.pending_release:
+            return False
+        freed_any = False
+        remaining: list[tuple[Any, list[Any], int]] = []
+        for event, tensors, pbytes in unit.pending_release:
+            done = force
+            if not done:
+                try:
+                    done = bool(event.query())
+                except Exception:
+                    done = True
+            if done:
+                if force and event is not None:
+                    try:
+                        event.synchronize()
+                    except Exception:
+                        pass
+                tensors.clear()
+                if pbytes > 0:
+                    self._pinned_bytes_used = max(0, self._pinned_bytes_used - pbytes)
+                freed_any = True
+            else:
+                remaining.append((event, tensors, pbytes))
+        unit.pending_release = remaining
+        if freed_any and unit.ready_event is not None:
+            try:
+                if force or unit.ready_event.query():
+                    unit.ready_event = None
+            except Exception:
+                unit.ready_event = None
+        return freed_any
+
+    def _reap_all_pending(self, *, force: bool = False) -> bool:
+        freed_any = False
+        for state in self._live_states():
+            for unit in state.units:
+                if self._reap_unit_pending(unit, force=force):
+                    freed_any = True
+        return freed_any
+
+    def _sync_device_streams(self, device: Any) -> None:
+        h2d_stream, d2h_stream = self._get_streams(device)
+        try:
+            h2d_stream.synchronize()
+        except Exception:
+            pass
+        try:
+            d2h_stream.synchronize()
+        except Exception:
+            pass
+
+    def _compute_weight_budget(
+        self,
+        device: Any,
+        *,
+        memory_required: int = 0,
+        minimum_memory_required: int | None = None,
+    ) -> int:
+        import torch
+        import comfy.model_management as model_management
+
+        dev = _normalize_device(device)
+        total_vram = int(torch.cuda.get_device_properties(dev).total_memory)
+        free_cuda, _ = torch.cuda.mem_get_info(dev)
+        reserved = int(torch.cuda.memory_reserved(dev))
+        external_used = max(0, total_vram - int(free_cuda) - reserved)
+
+        if total_vram <= int(8.5 * _GIB):
+            base_headroom = int(2.2 * _GIB)
+        elif total_vram <= int(12.5 * _GIB):
+            base_headroom = int(2.4 * _GIB)
+        else:
+            base_headroom = int(2.8 * _GIB)
+
+        extra_req = max(int(memory_required or 0), int(minimum_memory_required or 0))
+        headroom = max(base_headroom, extra_req + int(model_management.extra_reserved_memory()))
+        budget = max(_MIN_WEIGHT_BUDGET_BYTES, total_vram - external_used - headroom - self._oom_backoff_bytes)
+
+        vram_state = model_management.vram_state
+        if vram_state == model_management.VRAMState.LOW_VRAM:
+            budget = min(budget, int(total_vram * 0.55))
+        elif vram_state == model_management.VRAMState.NO_VRAM:
+            budget = min(budget, 1024 * _MIB)
+        return max(_MIN_WEIGHT_BUDGET_BYTES, budget)
+
+    def _ensure_free_cuda_for_h2d(self, device: Any, needed_bytes: int, *, margin: int = _EVICT_SYNC_MARGIN_BYTES) -> None:
+        import torch
+
+        dev = _normalize_device(device)
+        free_cuda, _ = torch.cuda.mem_get_info(dev)
+        if int(free_cuda) >= needed_bytes + margin:
+            return
+        self._reap_all_pending(force=False)
+        free_cuda, _ = torch.cuda.mem_get_info(dev)
+        if int(free_cuda) >= needed_bytes + margin:
+            return
+        _, d2h_stream = self._get_streams(dev)
+        try:
+            d2h_stream.synchronize()
+        except Exception:
+            pass
+        self._reap_all_pending(force=True)
+        torch.cuda.empty_cache()
+
+    def _restore_unit_from_backup_to_cpu(
+        self,
+        patcher: Any,
+        state: _SwapModelState,
+        unit: _SwapUnit,
+        device: Any,
+    ) -> bool:
+        """Revert patched keys in ``unit`` to ``patcher.backup`` on CPU to save RAM."""
+        import comfy.utils
+
+        if patcher is None or not getattr(patcher, "backup", None):
+            return False
+        backed_keys = [key for key in unit.patch_keys if key in patcher.backup]
+        if not backed_keys:
+            return False
+        self._sync_device_streams(device)
+        self._reap_unit_pending(unit, force=True)
+        real_model = state.real_model()
+        if real_model is None:
+            return False
+        for key in backed_keys:
+            bk = patcher.backup[key]
+            target = bk.weight.to(device="cpu")
+            if bk.inplace_update:
+                comfy.utils.copy_to_param(real_model, key, target)
+            else:
+                comfy.utils.set_attr_param(real_model, key, target)
+        unit.patched_uuid = None
+        return True
+
+    def _move_unit_d2h(
+        self,
+        state: _SwapModelState,
+        unit: _SwapUnit,
+        device: Any,
+        *,
+        allow_pin: bool = True,
+        patcher: Any | None = None,
+        allow_backup_revert: bool = True,
+    ) -> int:
+        import torch
+
+        if unit.kind == "cpu_only" or unit.location != "gpu":
+            return 0
+        dev = _normalize_device(device)
+        self._reap_unit_pending(unit, force=False)
+
+        if (
+            allow_backup_revert
+            and patcher is not None
+            and getattr(patcher, "backup", None)
+            and any(k in patcher.backup for k in unit.patch_keys)
+        ):
+            avail = _available_system_ram()
+            if avail is not None and avail < _MIN_AVAILABLE_RAM_FOR_KEEP_PATCHED_BYTES:
+                if self._restore_unit_from_backup_to_cpu(patcher, state, unit, dev):
+                    # Move any remaining non-backed tensors in the unit to CPU normally.
+                    old_gpu = unit.nbytes
+                    for entry in unit.entries:
+                        tensor = unit.current_tensor(entry)
+                        if tensor is None or _tensor_is_meta(tensor):
+                            continue
+                        if _tensor_device(tensor).type == "cuda":
+                            inners, ctx, size, stride = _extract_inners(tensor)
+                            cpu_inners = {k: v.to(device="cpu") for k, v in inners.items()}
+                            moved = (
+                                cpu_inners["_raw"]
+                                if ctx is None
+                                else _QuantizedTensor.__tensor_unflatten__(cpu_inners, ctx, size, stride)
+                            )
+                            unit.assign_tensor(entry, moved)
+                    delta = state.refresh_unit_slots(unit)
+                    self._total_gpu_bytes = max(0, self._total_gpu_bytes + delta)
+                    real_model = state.real_model()
+                    if real_model is not None:
+                        real_model.model_loaded_weight_memory = state.gpu_bytes
+                    return old_gpu
+
+        _, d2h_stream = self._get_streams(dev)
+        if unit.ready_event is not None:
+            d2h_stream.wait_event(unit.ready_event)
+        d2h_stream.wait_stream(torch.cuda.current_stream(dev))
+
+        use_pin = self._can_pin(unit.nbytes, allow_pin=allow_pin)
+        old_gpu_tensors: list[Any] = []
+        new_pinned = 0
+        old_nbytes = unit.nbytes
+
+        with torch.cuda.stream(d2h_stream):
+            for entry in unit.entries:
+                tensor = unit.current_tensor(entry)
+                if tensor is None or _tensor_is_meta(tensor):
+                    continue
+                if _tensor_device(tensor).type != "cuda":
+                    continue
+                inners, ctx, size, stride = _extract_inners(tensor)
+                cpu_inners: dict[str, Any] = {}
+                for key, src in inners.items():
+                    if src.device.type != "cuda":
+                        cpu_inners[key] = src
+                        continue
+                    old_gpu_tensors.append(src)
+                    src.record_stream(d2h_stream)
+                    pin_this = use_pin and src.is_contiguous() and int(src.nbytes) >= _MIN_PIN_TENSOR_BYTES
+                    if pin_this:
+                        dst = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
+                        new_pinned += int(dst.nbytes)
+                    else:
+                        dst = torch.empty(src.shape, dtype=src.dtype, device="cpu")
+                    dst.copy_(src, non_blocking=True)
+                    cpu_inners[key] = dst
+                moved = (
+                    cpu_inners["_raw"]
+                    if ctx is None
+                    else _QuantizedTensor.__tensor_unflatten__(cpu_inners, ctx, size, stride)
+                )
+                unit.assign_tensor(entry, moved)
+
+        event = d2h_stream.record_event()
+        unit.pending_release.append((event, old_gpu_tensors, 0))
+        unit.ready_event = event
+        unit.location = "cpu"
+        unit.pinned_bytes += new_pinned
+        self._pinned_bytes_used += new_pinned
+        state.gpu_bytes = max(0, state.gpu_bytes - old_nbytes)
+        self._total_gpu_bytes = max(0, self._total_gpu_bytes - old_nbytes)
+        if unit in state.recently_finished:
+            state.recently_finished.remove(unit)
+        real_model = state.real_model()
+        if real_model is not None:
+            real_model.model_loaded_weight_memory = state.gpu_bytes
+        return old_nbytes
+
+    def _move_unit_h2d(
+        self,
+        state: _SwapModelState,
+        unit: _SwapUnit,
+        device: Any,
+    ) -> int:
+        import torch
+
+        if unit.kind == "cpu_only" or unit.location == "gpu":
+            return 0
+        dev = _normalize_device(device)
+        self._reap_unit_pending(unit, force=False)
+        self._ensure_free_cuda_for_h2d(dev, unit.nbytes)
+
+        h2d_stream, _ = self._get_streams(dev)
+        if unit.ready_event is not None:
+            h2d_stream.wait_event(unit.ready_event)
+
+        old_cpu_tensors: list[Any] = []
+        old_pinned = unit.pinned_bytes
+        unit.pinned_bytes = 0
+
+        with torch.cuda.stream(h2d_stream):
+            for entry in unit.entries:
+                tensor = unit.current_tensor(entry)
+                if tensor is None or _tensor_is_meta(tensor):
+                    continue
+                inners, ctx, size, stride = _extract_inners(tensor)
+                if all(v.device == dev for v in inners.values()):
+                    continue
+                gpu_inners: dict[str, Any] = {}
+                for key, src in inners.items():
+                    if src.device == dev:
+                        gpu_inners[key] = src
+                        continue
+                    old_cpu_tensors.append(src)
+                    dst = torch.empty(src.shape, dtype=src.dtype, device=dev)
+                    dst.copy_(src, non_blocking=True)
+                    gpu_inners[key] = dst
+                moved = (
+                    gpu_inners["_raw"]
+                    if ctx is None
+                    else _QuantizedTensor.__tensor_unflatten__(gpu_inners, ctx, size, stride)
+                )
+                unit.assign_tensor(entry, moved)
+
+        event = h2d_stream.record_event()
+        unit.pending_release.append((event, old_cpu_tensors, old_pinned))
+        unit.ready_event = event
+        unit.location = "gpu"
+        state.gpu_bytes += unit.nbytes
+        self._total_gpu_bytes += unit.nbytes
+        real_model = state.real_model()
+        if real_model is not None:
+            real_model.model_loaded_weight_memory = state.gpu_bytes
+        return unit.nbytes
+
+    def _wait_unit_ready_for_compute(self, unit: _SwapUnit, device: Any) -> None:
+        import torch
+
+        dev = _normalize_device(device)
+        if unit.ready_event is not None:
+            cur_stream = torch.cuda.current_stream(dev)
+            cur_stream.wait_event(unit.ready_event)
+            for entry in unit.entries:
+                tensor = unit.current_tensor(entry)
+                if tensor is None or _tensor_is_meta(tensor):
+                    continue
+                inners, _, _, _ = _extract_inners(tensor)
+                for inner in inners.values():
+                    if inner.device.type == "cuda":
+                        inner.record_stream(cur_stream)
+            try:
+                if unit.ready_event.query():
+                    unit.ready_event = None
+            except Exception:
+                pass
+        self._reap_unit_pending(unit, force=False)
+
+    def _sync_patcher_uuid(self, patcher: Any, state: _SwapModelState, device: Any, *, force_patch_weights: bool) -> None:
+        import comfy.utils
+
+        target_uuid = patcher.patches_uuid
+        if state.applied_patches_uuid == target_uuid and not force_patch_weights:
+            return
+        if state.applied_patches_uuid is not None and getattr(patcher, "backup", None):
+            self._sync_device_streams(device)
+            self._reap_all_pending(force=True)
+            real_model = state.real_model()
+            if real_model is not None:
+                patcher.unpatch_hooks()
+                affected_units: set[int] = set()
+                for key in list(patcher.backup.keys()):
+                    bk = patcher.backup[key]
+                    if bk.inplace_update:
+                        comfy.utils.copy_to_param(real_model, key, bk.weight)
+                    else:
+                        comfy.utils.set_attr_param(real_model, key, bk.weight)
+                    unit = state.key_to_unit.get(key)
+                    if unit is not None:
+                        affected_units.add(unit.unit_id)
+                patcher.backup.clear()
+                for unit in state.units:
+                    if unit.unit_id in affected_units:
+                        state.refresh_unit_slots(unit)
+                    unit.patched_uuid = None
+                self._recompute_global_gpu_bytes()
+        state.applied_patches_uuid = target_uuid
+        real_model = state.real_model()
+        if real_model is not None:
+            real_model.current_weight_patches_uuid = target_uuid
+
+    def _apply_wrapper_patches(self, patcher: Any, state: _SwapModelState, device: Any) -> None:
+        import comfy.model_patcher as mp_mod
+
+        real_model = state.real_model()
+        if real_model is None:
+            return
+        for mod_name, mod in real_model.named_modules():
+            if not hasattr(mod, "comfy_cast_weights"):
+                continue
+            weight_key = f"{mod_name}.weight"
+            bias_key = f"{mod_name}.bias"
+            mod.weight_function = []
+            mod.bias_function = []
+            if weight_key in patcher.weight_wrapper_patches:
+                mod.weight_function.extend(patcher.weight_wrapper_patches[weight_key])
+            if bias_key in patcher.weight_wrapper_patches:
+                mod.bias_function.extend(patcher.weight_wrapper_patches[bias_key])
+            mp_mod.move_weight_functions(mod, device)
+
+    def _patch_unit_if_needed(self, patcher: Any, state: _SwapModelState, unit: _SwapUnit, device: Any) -> None:
+        if patcher is None or unit.patched_uuid == patcher.patches_uuid:
+            return
+        patches = getattr(patcher, "patches", None)
+        if not patches:
+            unit.patched_uuid = patcher.patches_uuid
+            return
+        target_keys = [k for k in unit.patch_keys if k in patches]
+        if not target_keys:
+            unit.patched_uuid = patcher.patches_uuid
+            return
+        self._wait_unit_ready_for_compute(unit, device)
+        self._reap_unit_pending(unit, force=True)
+        for key in target_keys:
+            patcher.patch_weight_to_device(key, device_to=device, inplace_update=False)
+        delta = state.refresh_unit_slots(unit)
+        self._total_gpu_bytes = max(0, self._total_gpu_bytes + delta)
+        real_model = state.real_model()
+        if real_model is not None:
+            real_model.model_loaded_weight_memory = state.gpu_bytes
+        unit.patched_uuid = patcher.patches_uuid
+
+    def _collect_evictable_units(
+        self,
+        *,
+        exclude_states: set[int],
+        device: Any,
+    ) -> list[tuple[_SwapModelState, _SwapUnit, Any | None]]:
+        import comfy.model_management as model_management
+
+        dev = _normalize_device(device)
+        # Prefer LRU models first (current_loaded_models is MRU-first).
+        ordered_states: list[tuple[_SwapModelState, Any | None]] = []
+        seen_state_ids: set[int] = set()
+        for loaded in reversed(model_management.current_loaded_models):
+            patcher = loaded.model
+            if patcher is None or _normalize_device(patcher.load_device) != dev:
+                continue
+            real_model = getattr(patcher, "model", None)
+            if real_model is None:
+                continue
+            state = getattr(real_model, "_soya_workshop_vram_state", None)
+            if state is None or id(state) in exclude_states or id(state) in seen_state_ids:
+                continue
+            seen_state_ids.add(id(state))
+            ordered_states.append((state, patcher))
+
+        for state in self._live_states():
+            if id(state) in exclude_states or id(state) in seen_state_ids:
+                continue
+            patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
+            ordered_states.append((state, patcher))
+
+        evictable: list[tuple[_SwapModelState, _SwapUnit, Any | None]] = []
+        for state, patcher in ordered_states:
+            # Evict lazy, then pack, then tail blocks, then resident_small.
+            for group in (
+                reversed(state.lazy_units),
+                reversed(state.pack_units),
+                reversed(state.block_units),
+                [state.resident_small_unit] if state.resident_small_unit is not None else [],
+            ):
+                for unit in group:
+                    if unit.kind != "cpu_only" and unit.location == "gpu":
+                        evictable.append((state, unit, patcher))
+        return evictable
+
+    def _pick_streaming_victim(
+        self,
+        state: _SwapModelState,
+        *,
+        exclude_units: set[int],
+        device: Any,
+    ) -> tuple[_SwapModelState, _SwapUnit, Any | None] | None:
+        # 1. Inactive models on GPU first.
+        inactive = self._collect_evictable_units(exclude_states={id(state)}, device=device)
+        if inactive:
+            return inactive[0]
+        # 2. Belady MRU for cyclic loops: most-recently-finished block unit.
+        for unit in reversed(state.recently_finished):
+            if unit.unit_id in exclude_units or unit is state.active_unit:
+                continue
+            if unit.kind == "block" and unit.location == "gpu":
+                patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
+                return (state, unit, patcher)
+        # 3. Fallback: furthest GPU block unit from the active unit.
+        active_idx = state.active_unit.order_index if state.active_unit is not None else -1
+        candidates = [
+            u for u in state.block_units
+            if u.location == "gpu" and u.unit_id not in exclude_units and u is not state.active_unit
+        ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda u: abs(u.order_index - active_idx), reverse=True)
+        patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
+        return (state, candidates[0], patcher)
+
+    def _exchange_for_models(
+        self,
+        active_pairs: list[tuple[Any, _SwapModelState]],
+        device: Any,
+        *,
+        weight_budget: int,
+        force_patch_weights: bool,
+    ) -> int:
+        dev = _normalize_device(device)
+        active_state_ids = {id(state) for _, state in active_pairs}
+        evictable = self._collect_evictable_units(exclude_states=active_state_ids, device=dev)
+        swapped_out_bytes = 0
+
+        for patcher, state in active_pairs:
+            state.active_patcher_ref = weakref.ref(patcher)
+            state.stream_budget = weight_budget
+            self._sync_patcher_uuid(patcher, state, dev, force_patch_weights=force_patch_weights)
+            self._apply_wrapper_patches(patcher, state, dev)
+
+        incoming: list[tuple[Any, _SwapModelState, _SwapUnit]] = []
+        for patcher, state in active_pairs:
+            if state.resident_small_unit is not None:
+                incoming.append((patcher, state, state.resident_small_unit))
+            for unit in state.block_units:
+                incoming.append((patcher, state, unit))
+            for unit in state.pack_units:
+                incoming.append((patcher, state, unit))
+
+        # First account for already-resident active units; evict inactive models if over budget.
+        while self._total_gpu_bytes > weight_budget and evictable:
+            v_state, v_unit, v_patcher = evictable.pop(0)
+            swapped_out_bytes += self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+
+        # Interleaved full-duplex bidirectional exchange loop.
+        for patcher, state, in_unit in incoming:
+            if in_unit.location == "gpu":
+                self._patch_unit_if_needed(patcher, state, in_unit, dev)
+                continue
+            while self._total_gpu_bytes + in_unit.nbytes > weight_budget and evictable:
+                v_state, v_unit, v_patcher = evictable.pop(0)
+                swapped_out_bytes += self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+                self._reap_all_pending(force=False)
+            if self._total_gpu_bytes + in_unit.nbytes > weight_budget:
+                # Leave remaining units in RAM for intra-model streaming.
+                continue
+            self._move_unit_h2d(state, in_unit, dev)
+            self._patch_unit_if_needed(patcher, state, in_unit, dev)
+            self._reap_unit_pending(in_unit, force=False)
+
+        self._sync_device_streams(dev)
+        self._reap_all_pending(force=True)
+
+        for patcher, state in active_pairs:
+            state.recompute_gpu_bytes()
+            real_model = state.real_model()
+            if real_model is not None:
+                real_model.model_loaded_weight_memory = state.gpu_bytes
+                real_model.device = dev if state.gpu_bytes > 0 else patcher.offload_device
+                real_model.model_lowvram = False
+                real_model.model_offload_buffer_memory = 0
+            state.sync_streaming_hooks(dev)
+
+        self._recompute_global_gpu_bytes()
+        return swapped_out_bytes
+
+    def load_models_gpu(
+        self,
+        original_load_models_gpu,
+        models,
+        memory_required: int = 0,
+        force_patch_weights: bool = False,
+        minimum_memory_required: int | None = None,
+        force_full_load: bool = False,
+    ) -> None:
+        import torch
+        import comfy.model_management as model_management
+        from comfy.patcher_extension import CallbacksMP
+
+        if getattr(self._in_hook, "active", False):
+            return original_load_models_gpu(
+                models,
+                memory_required=memory_required,
+                force_patch_weights=force_patch_weights,
+                minimum_memory_required=minimum_memory_required,
+                force_full_load=force_full_load,
+            )
+
+        models_list = list(models)
+        if models_list:
+            try:
+                from . import soya_vram_handoff
+
+                soya_vram_handoff.release_local_llms(source="soya_workshop_vram")
+            except Exception as exc:
+                LOGGER.warning("[Soya:WorkshopVRAM] Local LLM handoff before load failed: %s", exc)
+
+        model_management.cleanup_models_gc()
+
+        # Order-preserving dedup matching ComfyUI core.
+        models_temp: dict[Any, None] = {}
+        for m in models_list:
+            models_temp[m] = None
+            if hasattr(m, "model_patches_models"):
+                for mm in m.model_patches_models():
+                    models_temp[mm] = None
+        deduped = list(models_temp)
+        deduped.reverse()
+
+        cuda_models: list[Any] = []
+        other_models: list[Any] = []
+        for patcher in deduped:
+            load_dev = _normalize_device(getattr(patcher, "load_device", None))
+            if (
+                load_dev is not None
+                and load_dev.type == "cuda"
+                and hasattr(patcher, "model")
+                and isinstance(patcher.model, torch.nn.Module)
+                and not patcher.is_dynamic()
+            ):
+                cuda_models.append(patcher)
+            else:
+                other_models.append(patcher)
+
+        self._in_hook.active = True
+        try:
+            if other_models:
+                original_load_models_gpu(
+                    other_models,
+                    memory_required=memory_required,
+                    force_patch_weights=force_patch_weights,
+                    minimum_memory_required=minimum_memory_required,
+                    force_full_load=force_full_load,
+                )
+            if not cuda_models:
+                return
+
+            with self._lock:
+                by_device: dict[Any, list[Any]] = {}
+                for patcher in cuda_models:
+                    dev = _normalize_device(patcher.load_device)
+                    by_device.setdefault(dev, []).append(patcher)
+
+                for dev, dev_patchers in by_device.items():
+                    models_to_load: list[model_management.LoadedModel] = []
+                    for patcher in dev_patchers:
+                        lm = model_management.LoadedModel(patcher)
+                        try:
+                            idx = model_management.current_loaded_models.index(lm)
+                        except ValueError:
+                            idx = None
+                        if idx is not None:
+                            loaded = model_management.current_loaded_models[idx]
+                            loaded.currently_used = True
+                            models_to_load.append(loaded)
+                        else:
+                            LOGGER.info("[Soya:WorkshopVRAM] Requested to load %s", patcher.model.__class__.__name__)
+                            models_to_load.append(lm)
+
+                    # Detach clones just like ComfyUI core.
+                    for lm in models_to_load:
+                        to_unload = [
+                            i for i in range(len(model_management.current_loaded_models))
+                            if lm.model.is_clone(model_management.current_loaded_models[i].model)
+                        ]
+                        for i in reversed(to_unload):
+                            old = model_management.current_loaded_models.pop(i)
+                            old.model.detach(unpatch_all=False)
+                            if old.model_finalizer is not None:
+                                old.model_finalizer.detach()
+
+                    active_pairs: list[tuple[Any, _SwapModelState]] = []
+                    for lm in models_to_load:
+                        patcher = lm.model
+                        real_model = patcher.model
+                        with patcher.use_ejected(skip_and_inject_on_exit_only=True):
+                            for k, v in patcher.object_patches.items():
+                                import comfy.utils
+
+                                old_obj = comfy.utils.set_attr(real_model, k, v)
+                                if k not in patcher.object_patches_backup:
+                                    patcher.object_patches_backup[k] = old_obj
+                            patcher.model_patches_to(dev)
+                            dtype = patcher.model_dtype()
+                            if dtype is not None:
+                                patcher.model_patches_to(dtype)
+                        state = self.get_or_create_state(real_model)
+                        active_pairs.append((patcher, state))
+
+                    with torch.cuda.device(dev):
+                        budget = self._compute_weight_budget(
+                            dev,
+                            memory_required=memory_required,
+                            minimum_memory_required=minimum_memory_required,
+                        )
+                        try:
+                            swapped_out = self._exchange_for_models(
+                                active_pairs,
+                                dev,
+                                weight_budget=budget,
+                                force_patch_weights=force_patch_weights,
+                            )
+                        except RuntimeError as exc:
+                            if not _is_oom_error(exc):
+                                raise
+                            LOGGER.warning(
+                                "[Soya:WorkshopVRAM] OOM during load; backing off budget by %.0f MiB and retrying",
+                                _OOM_BACKOFF_STEP_BYTES / _MIB,
+                            )
+                            self._sync_device_streams(dev)
+                            self._reap_all_pending(force=True)
+                            self._oom_backoff_bytes += _OOM_BACKOFF_STEP_BYTES
+                            self.offload_device_units(dev, memory_to_free=None)
+                            torch.cuda.empty_cache()
+                            retry_budget = self._compute_weight_budget(
+                                dev,
+                                memory_required=memory_required,
+                                minimum_memory_required=minimum_memory_required,
+                            )
+                            swapped_out = self._exchange_for_models(
+                                active_pairs,
+                                dev,
+                                weight_budget=retry_budget,
+                                force_patch_weights=force_patch_weights,
+                            )
+                            budget = retry_budget
+
+                    for lm, (patcher, state) in zip(models_to_load, active_pairs):
+                        real_model = patcher.model
+                        lm.real_model = weakref.ref(real_model)
+                        if lm.model_finalizer is None:
+                            lm.model_finalizer = weakref.finalize(real_model, model_management.cleanup_models)
+                            lm.model_finalizer.atexit = False
+                        for callback in patcher.get_all_callbacks(CallbacksMP.ON_LOAD):
+                            callback(patcher, dev, budget, force_patch_weights, not state.has_offloaded_blocks())
+                        patcher.apply_hooks(patcher.forced_hooks, force_apply=True)
+                        if lm in model_management.current_loaded_models:
+                            model_management.current_loaded_models.remove(lm)
+                        model_management.current_loaded_models.insert(0, lm)
+                        LOGGER.info(
+                            "[Soya:WorkshopVRAM] Loaded %s: VRAM %.1f MiB / RAM %.1f MiB "
+                            "(budget %.1f MiB, streaming=%s, swapped_out=%.1f MiB)",
+                            state.model_name,
+                            state.gpu_bytes / _MIB,
+                            state.total_cpu_bytes() / _MIB,
+                            budget / _MIB,
+                            state.has_offloaded_blocks(),
+                            swapped_out / _MIB,
+                        )
+        finally:
+            self._in_hook.active = False
+
+    def on_block_enter(self, state: _SwapModelState, unit: _SwapUnit, device: Any) -> None:
+        import torch
+
+        dev = _normalize_device(device)
+        with self._lock:
+            state.active_unit = unit
+            patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
+            budget = state.stream_budget or self._compute_weight_budget(dev)
+
+            if unit.location != "gpu":
+                try:
+                    self._promote_unit_with_eviction(state, unit, dev, budget=budget, patcher=patcher)
+                except RuntimeError as exc:
+                    if not _is_oom_error(exc):
+                        raise
+                    self._sync_device_streams(dev)
+                    self._reap_all_pending(force=True)
+                    self._oom_backoff_bytes += _OOM_BACKOFF_STEP_BYTES
+                    budget = max(_MIN_WEIGHT_BUDGET_BYTES, budget - _OOM_BACKOFF_STEP_BYTES)
+                    state.stream_budget = budget
+                    torch.cuda.empty_cache()
+                    self._promote_unit_with_eviction(state, unit, dev, budget=budget, patcher=patcher)
+
+            self._wait_unit_ready_for_compute(unit, dev)
+            self._patch_unit_if_needed(patcher, state, unit, dev)
+
+            # Lookahead prefetch next cyclic block over full-duplex PCIe while GPU computes this block.
+            blocks = state.block_units
+            if len(blocks) > 1 and state.has_offloaded_blocks():
+                try:
+                    idx = blocks.index(unit)
+                except ValueError:
+                    return
+                next_unit = blocks[(idx + 1) % len(blocks)]
+                if next_unit.location == "cpu" and next_unit is not unit:
+                    exclude = {unit.unit_id, next_unit.unit_id}
+                    if self._total_gpu_bytes + next_unit.nbytes > budget:
+                        victim = self._pick_streaming_victim(state, exclude_units=exclude, device=dev)
+                        if victim is not None:
+                            v_state, v_unit, v_patcher = victim
+                            self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+                    if self._total_gpu_bytes + next_unit.nbytes <= budget:
+                        free_cuda, _ = torch.cuda.mem_get_info(dev)
+                        if int(free_cuda) >= next_unit.nbytes + _PREFETCH_EXTRA_MARGIN_BYTES:
+                            try:
+                                self._move_unit_h2d(state, next_unit, dev)
+                            except RuntimeError as exc:
+                                if _is_oom_error(exc):
+                                    torch.cuda.empty_cache()
+                                else:
+                                    raise
+
+    def _promote_unit_with_eviction(
+        self,
+        state: _SwapModelState,
+        unit: _SwapUnit,
+        device: Any,
+        *,
+        budget: int,
+        patcher: Any | None,
+    ) -> None:
+        exclude = {unit.unit_id}
+        evicted_any = False
+        while self._total_gpu_bytes + unit.nbytes > budget:
+            victim = self._pick_streaming_victim(state, exclude_units=exclude, device=device)
+            if victim is None:
+                break
+            v_state, v_unit, v_patcher = victim
+            self._move_unit_d2h(v_state, v_unit, device, allow_pin=True, patcher=v_patcher)
+            evicted_any = True
+        if evicted_any:
+            self._ensure_free_cuda_for_h2d(device, unit.nbytes)
+        self._move_unit_h2d(state, unit, device)
+
+    def on_block_exit(self, state: _SwapModelState, unit: _SwapUnit) -> None:
+        with self._lock:
+            if unit.kind == "block" and unit.location == "gpu":
+                if unit in state.recently_finished:
+                    state.recently_finished.remove(unit)
+                state.recently_finished.append(unit)
+            if state.active_unit is unit:
+                state.active_unit = None
+            self._reap_all_pending(force=False)
+
+    def on_module_enter(self, module: Any) -> None:
+        entry = self._module_registry.get(id(module))
+        if entry is None:
+            return
+        state_ref, unit = entry
+        state = state_ref()
+        if state is None or unit.kind != "block" or not state.has_offloaded_blocks():
+            return
+        patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
+        device = patcher.load_device if patcher is not None else None
+        if device is None:
+            import comfy.model_management as model_management
+
+            device = model_management.get_torch_device()
+        self.on_block_enter(state, unit, device)
+
+    def on_module_exit(self, module: Any) -> None:
+        entry = self._module_registry.get(id(module))
+        if entry is None:
+            return
+        state_ref, unit = entry
+        state = state_ref()
+        if state is None or unit.kind != "block":
+            return
+        self.on_block_exit(state, unit)
+
+    def ensure_module_on_device(self, module: Any, device: Any) -> None:
+        entry = self._module_registry.get(id(module))
+        if entry is None:
+            return
+        state_ref, unit = entry
+        state = state_ref()
+        if state is None or unit.kind == "cpu_only":
+            return
+        dev = _normalize_device(device)
+        if dev is None or dev.type != "cuda":
+            return
+        with self._lock:
+            if unit.location != "gpu":
+                patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
+                budget = state.stream_budget or self._compute_weight_budget(dev)
+                self._promote_unit_with_eviction(state, unit, dev, budget=budget, patcher=patcher)
+                self._wait_unit_ready_for_compute(unit, dev)
+                self._patch_unit_if_needed(patcher, state, unit, dev)
+            else:
+                self._wait_unit_ready_for_compute(unit, dev)
+
+    def offload_patcher(
+        self,
+        patcher: Any,
+        device_to: Any,
+        memory_to_free: int | None = None,
+        *,
+        allow_pin: bool = True,
+        allow_backup_revert: bool = True,
+    ) -> int:
+        del device_to
+        real_model = getattr(patcher, "model", None)
+        if real_model is None:
+            return 0
+        state = getattr(real_model, "_soya_workshop_vram_state", None)
+        if not isinstance(state, _SwapModelState):
+            return 0
+        dev = _normalize_device(getattr(patcher, "load_device", None))
+        if dev is None or dev.type != "cuda":
+            return 0
+        with self._lock:
+            freed = 0
+            limit = None if memory_to_free is None else int(memory_to_free)
+            groups = (
+                reversed(state.lazy_units),
+                reversed(state.pack_units),
+                reversed(state.block_units),
+                [state.resident_small_unit] if state.resident_small_unit is not None else [],
+            )
+            for group in groups:
+                for unit in group:
+                    if limit is not None and freed >= limit:
+                        break
+                    if unit.kind != "cpu_only" and unit.location == "gpu":
+                        freed += self._move_unit_d2h(
+                            state,
+                            unit,
+                            dev,
+                            allow_pin=allow_pin,
+                            patcher=patcher,
+                            allow_backup_revert=allow_backup_revert,
+                        )
+            self._sync_device_streams(dev)
+            self._reap_all_pending(force=True)
+            state.recompute_gpu_bytes()
+            real_model.model_loaded_weight_memory = state.gpu_bytes
+            if state.gpu_bytes == 0:
+                real_model.device = patcher.offload_device
+                state.remove_streaming_hooks()
+            else:
+                state.sync_streaming_hooks(dev)
+            self._recompute_global_gpu_bytes()
+            return freed
+
+    def offload_models(self, models: list[Any], device: Any, memory_to_free: int | None = None) -> int:
+        del device
+        remaining = None if memory_to_free is None else int(memory_to_free)
+        total_freed = 0
+        for patcher in models:
+            if remaining is not None and remaining <= 0:
+                break
+            freed = self.offload_patcher(patcher, getattr(patcher, "offload_device", None), memory_to_free=remaining)
+            total_freed += freed
+            if remaining is not None:
+                remaining -= freed
+        return total_freed
+
+    def offload_device_units(self, device: Any, *, memory_to_free: int | None = None, allow_pin: bool = True) -> int:
+        dev = _normalize_device(device)
+        freed = 0
+        limit = None if memory_to_free is None else int(memory_to_free)
+        for state, unit, patcher in self._collect_evictable_units(exclude_states=set(), device=dev):
+            if limit is not None and freed >= limit:
+                break
+            freed += self._move_unit_d2h(state, unit, dev, allow_pin=allow_pin, patcher=patcher)
+        self._sync_device_streams(dev)
+        self._reap_all_pending(force=True)
+        for state in self._live_states():
+            state.recompute_gpu_bytes()
+            real_model = state.real_model()
+            if real_model is not None:
+                real_model.model_loaded_weight_memory = state.gpu_bytes
+            if state.gpu_bytes == 0:
+                state.remove_streaming_hooks()
+        self._recompute_global_gpu_bytes()
+        return freed
+
+    def release_all_for_external_runtime(self) -> int:
+        """Drain transfers and move all managed VRAM and pinned RAM back to pageable CPU RAM."""
+        import torch
+
+        with self._lock:
+            freed = 0
+            states = self._live_states()
+            if states:
+                for idx, (h2d, d2h) in list(self._streams.items()):
+                    try:
+                        h2d.synchronize()
+                    except Exception:
+                        pass
+                    try:
+                        d2h.synchronize()
+                    except Exception:
+                        pass
+                for state in states:
+                    state.remove_streaming_hooks()
+                    patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
+                    dev = (
+                        _normalize_device(patcher.load_device)
+                        if patcher is not None and _normalize_device(patcher.load_device).type == "cuda"
+                        else torch.device("cuda", torch.cuda.current_device())
+                    )
+                    for unit in state.units:
+                        if unit.kind == "cpu_only":
+                            continue
+                        if unit.location == "gpu":
+                            freed += self._move_unit_d2h(
+                                state,
+                                unit,
+                                dev,
+                                allow_pin=False,
+                                patcher=patcher,
+                                allow_backup_revert=False,
+                            )
+                        # Drop any pinned CPU storage back to pageable RAM for external runtimes.
+                        if unit.pinned_bytes > 0:
+                            self._reap_unit_pending(unit, force=True)
+                            old_pinned = unit.pinned_bytes
+                            for entry in unit.entries:
+                                tensor = unit.current_tensor(entry)
+                                if tensor is None or _tensor_is_meta(tensor):
+                                    continue
+                                inners, ctx, size, stride = _extract_inners(tensor)
+                                if any(v.device.type == "cpu" and v.is_pinned() for v in inners.values()):
+                                    pageable_inners = {
+                                        k: (
+                                            v.clone(memory_format=torch.contiguous_format)
+                                            if v.device.type == "cpu" and v.is_pinned()
+                                            else v
+                                        )
+                                        for k, v in inners.items()
+                                    }
+                                    moved = (
+                                        pageable_inners["_raw"]
+                                        if ctx is None
+                                        else _QuantizedTensor.__tensor_unflatten__(pageable_inners, ctx, size, stride)
+                                    )
+                                    unit.assign_tensor(entry, moved)
+                            unit.pinned_bytes = 0
+                            self._pinned_bytes_used = max(0, self._pinned_bytes_used - old_pinned)
+                    self._sync_device_streams(dev)
+                    state.recompute_gpu_bytes()
+                    real_model = state.real_model()
+                    if real_model is not None:
+                        real_model.model_loaded_weight_memory = 0
+                        if patcher is not None:
+                            real_model.device = patcher.offload_device
+                self._reap_all_pending(force=True)
+                self._recompute_global_gpu_bytes()
+            gc.collect()
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+                    torch.cuda.ipc_collect()
+                except Exception:
+                    pass
+            return freed
+
+    def handle_unpatch_model(self, original_unpatch, patcher: Any, device_to: Any = None, unpatch_weights: bool = True):
+        real_model = getattr(patcher, "model", None)
+        state = getattr(real_model, "_soya_workshop_vram_state", None) if real_model is not None else None
+        if isinstance(state, _SwapModelState):
+            with self._lock:
+                dev = _normalize_device(getattr(patcher, "load_device", None))
+                if dev is not None and dev.type == "cuda":
+                    self._sync_device_streams(dev)
+                state.remove_streaming_hooks()
+                for unit in state.units:
+                    self._reap_unit_pending(unit, force=True)
+                    if unit.pinned_bytes > 0:
+                        self._pinned_bytes_used = max(0, self._pinned_bytes_used - unit.pinned_bytes)
+                        unit.pinned_bytes = 0
+                result = original_unpatch(patcher, device_to=device_to, unpatch_weights=unpatch_weights)
+                if unpatch_weights:
+                    state.applied_patches_uuid = None
+                    for unit in state.units:
+                        state.refresh_unit_slots(unit)
+                        unit.patched_uuid = None
+                    state.recently_finished.clear()
+                    state.active_unit = None
+                self._recompute_global_gpu_bytes()
+                return result
+        return original_unpatch(patcher, device_to=device_to, unpatch_weights=unpatch_weights)
+
+
+def on_module_enter(module: Any) -> None:
+    """Public hook for forward paths that call a layer's submodules directly."""
+    if _ENABLED and _ENGINE is not None:
+        _ENGINE.on_module_enter(module)
+
+
+def on_module_exit(module: Any) -> None:
+    """Public exit hook paired with ``on_module_enter``."""
+    if _ENABLED and _ENGINE is not None:
+        _ENGINE.on_module_exit(module)
+
+
+def offload_models(models: list[Any], device: Any, memory_to_free: int | None = None) -> int:
+    """Offload managed models from VRAM to RAM while retaining patched weights."""
+    if not (_ENABLED and _ENGINE is not None):
+        return 0
+    return _ENGINE.offload_models(models, device, memory_to_free=memory_to_free)
+
+
+def release_all_for_external_runtime() -> int:
+    """Release all managed VRAM and pinned RAM before Strata or llama.cpp loads."""
+    if not (_ENABLED and _ENGINE is not None):
+        return 0
+    return _ENGINE.release_all_for_external_runtime()
+
+
+def _should_activate() -> bool:
+    import torch
+    import comfy.memory_management
+    import comfy.model_management as model_management
+
+    if os.environ.get(SOYA_VRAM_MANAGER_ENV_KEY, "").strip().lower() != WORKSHOP_VRAM_MODE:
+        return False
+    if not torch.cuda.is_available():
+        return False
+    if model_management.cpu_mode():
+        return False
+    if bool(getattr(comfy.memory_management, "aimdo_enabled", False)):
+        LOGGER.warning(
+            "[Soya:WorkshopVRAM] SOYA_VRAM_MANAGER=workshop_beta requested while DynamicVRAM (aimdo) is active; skipping."
+        )
+        return False
+    if model_management.vram_state == model_management.VRAMState.DISABLED:
+        return False
+    return True
+
+
+def install_workshop_vram_manager() -> bool:
+    """Install hooks for the bidirectional single-copy VRAM <-> RAM manager if enabled."""
+    global _INSTALLED, _ENABLED, _ENGINE
+
+    with _INSTALL_LOCK:
+        if _INSTALLED:
+            return _ENABLED
+        if not _should_activate():
+            return False
+
+        import torch
+        import comfy.model_management as model_management
+        import comfy.model_patcher as model_patcher_mod
+        import comfy.ops as ops_mod
+
+        engine = BidirectionalSwapEngine()
+        _ENGINE = engine
+
+        # 1. load_models_gpu hook (inter-model bidirectional exchange + Strata/llama.cpp release)
+        orig_load = model_management.load_models_gpu
+        if not getattr(orig_load, "_soya_workshop_vram", False):
+            @wraps(orig_load)
+            def load_models_gpu_hook(
+                models,
+                memory_required=0,
+                force_patch_weights=False,
+                minimum_memory_required=None,
+                force_full_load=False,
+            ):
+                return engine.load_models_gpu(
+                    orig_load,
+                    models,
+                    memory_required=memory_required,
+                    force_patch_weights=force_patch_weights,
+                    minimum_memory_required=minimum_memory_required,
+                    force_full_load=force_full_load,
+                )
+
+            load_models_gpu_hook._soya_workshop_vram = True
+            load_models_gpu_hook._orig = orig_load
+            model_management.load_models_gpu = load_models_gpu_hook
+
+        # 2. free_memory hook (partial offload retains LoRA patches; full unload detaches cleanly)
+        orig_free = model_management.free_memory
+        if not getattr(orig_free, "_soya_workshop_vram", False):
+            @wraps(orig_free)
+            def free_memory_hook(memory_required, device, keep_loaded=None, for_dynamic=False, pins_required=0, ram_required=0):
+                keep = [] if keep_loaded is None else list(keep_loaded)
+                if device is not None and memory_required < 1e29:
+                    dev = _normalize_device(device)
+                    if dev is not None and dev.type == "cuda":
+                        need = max(0, int(memory_required) - int(model_management.get_free_memory(dev)))
+                        if need > 0:
+                            keep_ids = {
+                                lm.model.clone_base_uuid
+                                for lm in keep
+                                if getattr(lm, "model", None) is not None
+                            }
+                            candidates = [
+                                lm.model
+                                for lm in reversed(model_management.current_loaded_models)
+                                if getattr(lm, "model", None) is not None
+                                and lm.model.clone_base_uuid not in keep_ids
+                                and _normalize_device(lm.model.load_device) == dev
+                                and isinstance(getattr(lm.model.model, "_soya_workshop_vram_state", None), _SwapModelState)
+                            ]
+                            if candidates:
+                                engine.offload_models(candidates, dev, memory_to_free=need)
+                return orig_free(
+                    memory_required,
+                    device,
+                    keep_loaded=keep,
+                    for_dynamic=for_dynamic,
+                    pins_required=pins_required,
+                    ram_required=ram_required,
+                )
+
+            free_memory_hook._soya_workshop_vram = True
+            free_memory_hook._orig = orig_free
+            model_management.free_memory = free_memory_hook
+
+        # 3. unload_all_models hook (cleanly release VRAM + pinned RAM)
+        orig_unload_all = model_management.unload_all_models
+        if not getattr(orig_unload_all, "_soya_workshop_vram", False):
+            @wraps(orig_unload_all)
+            def unload_all_models_hook(*args, **kwargs):
+                engine.release_all_for_external_runtime()
+                return orig_unload_all(*args, **kwargs)
+
+            unload_all_models_hook._soya_workshop_vram = True
+            unload_all_models_hook._orig = orig_unload_all
+            model_management.unload_all_models = unload_all_models_hook
+
+        # 4. ModelPatcher.partially_unload / unpatch_model hooks
+        orig_partial_unload = model_patcher_mod.ModelPatcher.partially_unload
+        if not getattr(orig_partial_unload, "_soya_workshop_vram", False):
+            @wraps(orig_partial_unload)
+            def partially_unload_hook(self, device_to, memory_to_free=0, force_patch_weights=False):
+                real_model = getattr(self, "model", None)
+                state = getattr(real_model, "_soya_workshop_vram_state", None) if real_model is not None else None
+                if isinstance(state, _SwapModelState):
+                    limit = None if memory_to_free >= 1e29 else int(memory_to_free)
+                    return engine.offload_patcher(self, device_to, memory_to_free=limit)
+                return orig_partial_unload(
+                    self, device_to, memory_to_free=memory_to_free, force_patch_weights=force_patch_weights
+                )
+
+            partially_unload_hook._soya_workshop_vram = True
+            partially_unload_hook._orig = orig_partial_unload
+            model_patcher_mod.ModelPatcher.partially_unload = partially_unload_hook
+
+        orig_unpatch = model_patcher_mod.ModelPatcher.unpatch_model
+        if not getattr(orig_unpatch, "_soya_workshop_vram", False):
+            @wraps(orig_unpatch)
+            def unpatch_model_hook(self, device_to=None, unpatch_weights=True):
+                return engine.handle_unpatch_model(orig_unpatch, self, device_to=device_to, unpatch_weights=unpatch_weights)
+
+            unpatch_model_hook._soya_workshop_vram = True
+            unpatch_model_hook._orig = orig_unpatch
+            model_patcher_mod.ModelPatcher.unpatch_model = unpatch_model_hook
+
+        # 5. Universal cast_bias_weight safety net for non-hooked submodule calls
+        orig_cast = ops_mod.cast_bias_weight
+        if not getattr(orig_cast, "_soya_workshop_vram", False):
+            @wraps(orig_cast)
+            def cast_bias_weight_hook(
+                s,
+                input=None,
+                dtype=None,
+                device=None,
+                bias_dtype=None,
+                offloadable=False,
+                compute_dtype=None,
+                want_requant=False,
+            ):
+                if s is not None:
+                    target_device = device if device is not None else (input.device if input is not None else None)
+                    if target_device is not None:
+                        dev = target_device if isinstance(target_device, torch.device) else torch.device(target_device)
+                        if dev.type == "cuda":
+                            w = getattr(s, "weight", None)
+                            if w is not None and _tensor_device(w).type != "cuda":
+                                engine.ensure_module_on_device(s, dev)
+                            elif w is None:
+                                b = getattr(s, "bias", None)
+                                if b is not None and _tensor_device(b).type != "cuda":
+                                    engine.ensure_module_on_device(s, dev)
+                return orig_cast(
+                    s,
+                    input=input,
+                    dtype=dtype,
+                    device=device,
+                    bias_dtype=bias_dtype,
+                    offloadable=offloadable,
+                    compute_dtype=compute_dtype,
+                    want_requant=want_requant,
+                )
+
+            cast_bias_weight_hook._soya_workshop_vram = True
+            cast_bias_weight_hook._orig = orig_cast
+            ops_mod.cast_bias_weight = cast_bias_weight_hook
+
+        _INSTALLED = True
+        _ENABLED = True
+        LOGGER.info(
+            "[Soya:WorkshopVRAM] Bidirectional single-copy VRAM<->RAM manager enabled (BETA) "
+            "(pinned_cap=%.1f MiB)",
+            engine._max_pinned_bytes / _MIB,
+        )
+        return True

@@ -57,6 +57,12 @@ def release_local_llms(*, source: str, exclude: str | None = None, stop_servers:
 
 def evict_comfy_models_for_local_llm() -> None:
     """Synchronously free ComfyUI GPU and RAM-cached models before loading a local LLM."""
+    try:
+        from . import soya_workshop_vram
+        if soya_workshop_vram.is_enabled():
+            soya_workshop_vram.release_all_for_external_runtime()
+    except Exception as exc:
+        LOGGER.warning("[SOYA LocalLLM] Workshop VRAM release failed: %s", exc)
     loaded = getattr(model_management, "current_loaded_models", None)
     if loaded is not None and not loaded:
         return

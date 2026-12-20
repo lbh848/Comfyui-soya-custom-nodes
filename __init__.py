@@ -305,6 +305,14 @@ from .soya_illustration_json_v2 import register_illustration_v2
 register_illustration_v2(NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS)
 # END SOYA ILLUSTRATION V2
 
+# BEGIN SOYA WORKSHOP VRAM
+try:
+    from .soya_workshop_vram import install_workshop_vram_manager
+    install_workshop_vram_manager()
+except Exception as e:
+    print(f"[Soya:WorkshopVRAM] Failed to install bidirectional VRAM manager: {e}")
+# END SOYA WORKSHOP VRAM
+
 # BEGIN SOYA GEMMA VISION
 from .soya_gemma4_vision import register_gemma4_vision
 register_gemma4_vision(NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS)

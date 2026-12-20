@@ -242,6 +242,14 @@ def _offload_models(models, device, phase, *, aimdo_enabled=True, memory_to_free
         # Complete previous work, including prefetch streams, before releasing
         # their VRAM mappings. This is a boundary, never an in-forward hook.
         torch.cuda.synchronize(device)
+        workshop_vram = None
+        if not aimdo_enabled:
+            try:
+                from . import soya_workshop_vram as _workshop_vram
+                if _workshop_vram.is_enabled():
+                    workshop_vram = _workshop_vram
+            except Exception:
+                workshop_vram = None
         if aimdo_enabled:
             for model in ordered:
                 if partial and remaining <= 0:
@@ -267,6 +275,19 @@ def _offload_models(models, device, phase, *, aimdo_enabled=True, memory_to_free
                 if host_before is not None:
                     logging.info("[Soya:ModelMemory] %s: host weights %.1f -> %.1f MiB",
                                  phase, host_before / (1024 ** 2), model.loaded_ram_size() / (1024 ** 2))
+            model_management.soft_empty_cache()
+        elif workshop_vram is not None:
+            before_by_model = [(model, type(model.model).__name__, model.loaded_size()) for model in ordered]
+            workshop_vram.offload_models(ordered, device, memory_to_free=remaining if partial else None)
+            for model, name, before in before_by_model:
+                after = model.loaded_size()
+                delta = max(0, before - after)
+                total_freed += delta
+                if delta > 0:
+                    logging.info(
+                        "[Soya:ModelMemory] %s: %s VRAM %.1f -> %.1f MiB; patched RAM cache retained",
+                        phase, name, before / (1024 ** 2), after / (1024 ** 2),
+                    )
             model_management.soft_empty_cache()
         else:
             offload_ids = {model.clone_base_uuid for model in ordered}

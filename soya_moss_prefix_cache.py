@@ -456,34 +456,47 @@ def _forward_qwen35_layers(
 
     optimized_attention = optimized_attention_for_device(device, mask=mask is not None, small_input=True)
 
+    try:
+        from . import soya_workshop_vram as _workshop_vram
+        workshop_active = _workshop_vram.is_enabled()
+    except Exception:
+        _workshop_vram = None
+        workshop_active = False
+
     captured_states: Optional[list[dict[str, Any]]] = [] if capture_prefix_len is not None else None
     for idx, layer in enumerate(backbone.layers):
         model_management.throw_exception_if_processing_interrupted()
-        layer_past = past_states[idx] if past_states is not None else None
-        normed = layer.input_layernorm(x)
-        if layer.layer_type == "linear_attention":
-            h, state = _forward_linear_attn(
-                layer.linear_attn,
-                normed,
-                capture_prefix_len=capture_prefix_len,
-                past_state=layer_past,
-            )
-        else:
-            h, state = _forward_full_attn(
-                layer.self_attn,
-                normed,
-                attention_mask=mask,
-                freqs_cis=freqs_cis,
-                optimized_attention=optimized_attention,
-                capture_prefix_len=capture_prefix_len,
-                past_state=layer_past,
-            )
-        del normed
-        x = torch.add(x, h, out=x)
-        del h
-        x = torch.add(x, layer.mlp(x, norm=layer.post_attention_layernorm), out=x)
-        if captured_states is not None:
-            captured_states.append(state)
+        if workshop_active:
+            _workshop_vram.on_module_enter(layer)
+        try:
+            layer_past = past_states[idx] if past_states is not None else None
+            normed = layer.input_layernorm(x)
+            if layer.layer_type == "linear_attention":
+                h, state = _forward_linear_attn(
+                    layer.linear_attn,
+                    normed,
+                    capture_prefix_len=capture_prefix_len,
+                    past_state=layer_past,
+                )
+            else:
+                h, state = _forward_full_attn(
+                    layer.self_attn,
+                    normed,
+                    attention_mask=mask,
+                    freqs_cis=freqs_cis,
+                    optimized_attention=optimized_attention,
+                    capture_prefix_len=capture_prefix_len,
+                    past_state=layer_past,
+                )
+            del normed
+            x = torch.add(x, h, out=x)
+            del h
+            x = torch.add(x, layer.mlp(x, norm=layer.post_attention_layernorm), out=x)
+            if captured_states is not None:
+                captured_states.append(state)
+        finally:
+            if workshop_active:
+                _workshop_vram.on_module_exit(layer)
 
     if backbone.norm is not None:
         x = backbone.norm(x)
