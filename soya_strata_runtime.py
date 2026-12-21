@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import atexit
+import asyncio
 import base64
+from collections import OrderedDict
 import ctypes
 from dataclasses import dataclass
+import hashlib
 import io
 import json
 import logging
@@ -183,8 +186,46 @@ def _detect_total_ram_gib() -> float:
         return 32.0
 
 
+def _detect_available_ram_mib() -> float | None:
+    """Return available physical system RAM in MiB."""
+    if os.name == "nt":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return float(status.ullAvailPhys) / float(1 << 20)
+        except Exception:
+            pass
+    try:
+        import psutil
+        return float(psutil.virtual_memory().available) / float(1 << 20)
+    except Exception:
+        return None
+
+
 def _vision_threads() -> int:
+    override = os.environ.get("SOYA_STRATA_VISION_THREADS", "").strip()
+    if override:
+        try:
+            return max(1, min(32, int(override)))
+        except ValueError:
+            pass
     logical = os.cpu_count() or 8
+    if logical >= 12:
+        return max(2, min(6, logical // 2))
     return max(2, min(8, logical // 2))
 
 
@@ -373,7 +414,7 @@ class LiveGenerationRegistry:
             session.request_cancel()
 
 
-def _install_live_routes(registry: LiveGenerationRegistry) -> None:
+def _install_live_routes(registry: LiveGenerationRegistry, manager: "StrataRuntimeManager") -> None:
     try:
         from aiohttp import web
         from server import PromptServer
@@ -405,6 +446,27 @@ def _install_live_routes(registry: LiveGenerationRegistry) -> None:
         cancelled = registry.cancel(execution_id=execution_id, prompt_id=prompt_id)
         return web.json_response({"cancelled": cancelled}, status=200 if cancelled else 404)
 
+    @routes.get("/soya/local_llm/status")
+    async def soya_local_llm_status(request):
+        del request
+        snapshot = await asyncio.to_thread(manager.status_snapshot)
+        return web.json_response(snapshot)
+
+    @routes.post("/soya/local_llm/vision/preencode")
+    async def soya_local_llm_vision_preencode(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid JSON body"}, status=400)
+        images = payload.get("images") if isinstance(payload, dict) else None
+        if not isinstance(images, list) or not images or not all(isinstance(item, str) and item.strip() for item in images):
+            return web.json_response(
+                {"ok": False, "error": "images must be a non-empty list of strings"},
+                status=400,
+            )
+        result = await asyncio.to_thread(manager.preencode_vision_images, images)
+        return web.json_response(result)
+
     setattr(prompt_server, _LIVE_ROUTES_MARKER, True)
 
 
@@ -421,6 +483,10 @@ class StrataRuntimeManager:
         self._model_id: str = "qwen4-35b-a3b"
         self._live = LiveGenerationRegistry()
         self._handoff_registered = False
+        self._vision_cpu_only: bool = False
+        self._preencode_lock = threading.Lock()
+        self._preencoded_hashes: OrderedDict[str, None] = OrderedDict()
+        self._preencode_inflight: set[str] = set()
         atexit.register(self._atexit_shutdown)
 
     @property
@@ -436,7 +502,7 @@ class StrataRuntimeManager:
     def _ensure_handoff_registered(self) -> None:
         if not self._handoff_registered:
             register_local_llm_handoff("strata", self.release)
-            _install_live_routes(self._live)
+            _install_live_routes(self._live, self)
             self._handoff_registered = True
 
     def _http_json(self, method: str, path: str, body: dict[str, Any] | None = None,
@@ -472,6 +538,9 @@ class StrataRuntimeManager:
         self._proc = None
         self._base_url = None
         self._launch_key = None
+        self._vision_cpu_only = False
+        self._preencoded_hashes.clear()
+        self._preencode_inflight.clear()
         if proc is not None:
             _terminate_process_tree(proc)
         if self._log_handle is not None:
@@ -706,7 +775,15 @@ class StrataRuntimeManager:
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout or "").strip()[-800:]
             raise RuntimeError(f"Strata 실행 설정 생성 실패: {detail}")
-        return cfg_path
+        vision_cpu_only = False
+        try:
+            written_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            vision_cfg = written_cfg.get("vision")
+            if isinstance(vision_cfg, dict) and not vision_cfg.get("gpu", False):
+                vision_cpu_only = True
+        except Exception:
+            vision_cpu_only = False
+        return cfg_path, vision_cpu_only
 
     def _start_server_locked(
         self,
@@ -717,6 +794,7 @@ class StrataRuntimeManager:
         cfg_path: Path,
         runtime_work: Path,
         load_timeout: float,
+        vision_cpu_only: bool = False,
     ) -> None:
         self._stop_server_locked()
         py_exe = control_dir / "python" / ("python.exe" if os.name == "nt" else "python3")
@@ -728,10 +806,11 @@ class StrataRuntimeManager:
         except FileNotFoundError:
             pass
 
+        launcher = Path(__file__).resolve().with_name("soya_strata_server_launcher.py")
+        entry_args = [str(launcher)] if launcher.is_file() else ["-m", "serve.server"]
         cmd = [
             str(py_exe),
-            "-m",
-            "serve.server",
+            *entry_args,
             "--engine",
             "strata",
             "--config",
@@ -765,6 +844,7 @@ class StrataRuntimeManager:
         )
         self._base_url = f"http://127.0.0.1:{key.port}"
         self._launch_key = key
+        self._vision_cpu_only = bool(vision_cpu_only)
 
         deadline = time.monotonic() + float(load_timeout)
         while time.monotonic() < deadline:
@@ -847,9 +927,6 @@ class StrataRuntimeManager:
                 "워크플로우 관리에서 Qwen4 35B-A3B (Strata) 워크플로우를 먼저 설치하세요."
             )
 
-        # Free other local LLMs (e.g. llama-server) and ComfyUI GPU/RAM models before allocating.
-        prepare_for_local_llm("strata")
-
         key = StrataLaunchKey(
             runtime_dir=str(runtime_root),
             port=int(port),
@@ -861,6 +938,29 @@ class StrataRuntimeManager:
             gpu_device=int(gpu_device),
         )
         with self._lock:
+            warm_url = self._base_url if (self._is_alive() and self._launch_key == key) else None
+            warm_model = self._model_id
+        if warm_url is not None:
+            has_comfy_models = False
+            try:
+                import comfy.model_management as mm
+                has_comfy_models = bool(getattr(mm, "current_loaded_models", ()))
+            except Exception:
+                pass
+            if not has_comfy_models:
+                try:
+                    from . import soya_workshop_vram
+                    has_comfy_models = soya_workshop_vram.live_state_count() > 0
+                except Exception:
+                    pass
+            if has_comfy_models:
+                prepare_for_local_llm("strata")
+            return warm_url, warm_model, int(context_size)
+
+        # Free other local LLMs (e.g. llama-server) and ComfyUI GPU/RAM models before cold start.
+        prepare_for_local_llm("strata")
+
+        with self._lock:
             if self._is_alive() and self._launch_key == key:
                 assert self._base_url is not None
                 return self._base_url, self._model_id, int(context_size)
@@ -871,7 +971,7 @@ class StrataRuntimeManager:
                 shard1=shard1,
             )
             runtime_work = _comfy_root() / "strata" / "runtime"
-            cfg_path = self._build_run_config_locked(
+            cfg_path, vision_cpu_only = self._build_run_config_locked(
                 control_dir=control_dir,
                 engine_dir=engine_dir,
                 runtime_work=runtime_work,
@@ -889,9 +989,151 @@ class StrataRuntimeManager:
                 cfg_path=cfg_path,
                 runtime_work=runtime_work,
                 load_timeout=load_timeout,
+                vision_cpu_only=vision_cpu_only,
             )
             assert self._base_url is not None
             return self._base_url, self._model_id, int(context_size)
+
+    def status_snapshot(self) -> dict[str, Any]:
+        """Return live memory, queue, and Strata readiness status for handoff coordination."""
+        comfy_loaded = 0
+        try:
+            import comfy.model_management as mm
+            comfy_loaded = len(getattr(mm, "current_loaded_models", ()))
+        except Exception:
+            pass
+        workshop_states = 0
+        try:
+            from . import soya_workshop_vram
+            workshop_states = int(soya_workshop_vram.live_state_count())
+        except Exception:
+            pass
+        free_flags_pending = False
+        queue_running = 0
+        queue_pending = 0
+        try:
+            from server import PromptServer
+            prompt_server = getattr(PromptServer, "instance", None)
+            prompt_queue = getattr(prompt_server, "prompt_queue", None) if prompt_server is not None else None
+            if prompt_queue is not None:
+                free_flags_pending = bool(prompt_queue.get_flags(reset=False))
+                running, pending = prompt_queue.get_current_queue_volatile()
+                queue_running = len(running)
+                queue_pending = len(pending)
+        except Exception:
+            pass
+        return {
+            "strata_alive": self._is_alive(),
+            "strata_vision_cpu_only": bool(self._vision_cpu_only),
+            "comfy_loaded_models": comfy_loaded,
+            "workshop_vram_live_states": workshop_states,
+            "free_flags_pending": free_flags_pending,
+            "queue_running": queue_running,
+            "queue_pending": queue_pending,
+            "available_ram_mib": _detect_available_ram_mib(),
+        }
+
+    def preencode_vision_images(self, image_urls: list[str]) -> dict[str, Any]:
+        """Speculatively warm Strata's CPU Vision cache with 1-ahead image data URLs."""
+        if (
+            not isinstance(image_urls, list)
+            or not image_urls
+            or not all(isinstance(item, str) and item.strip() for item in image_urls)
+        ):
+            return {"ok": False, "skipped": "invalid_images"}
+        with self._lock:
+            base_url = self._base_url
+            alive = self._proc is not None and self._proc.poll() is None and bool(base_url)
+            cpu_only = self._vision_cpu_only
+        if not alive or not cpu_only or not base_url:
+            return {"ok": False, "skipped": "not_ready_or_gpu"}
+
+        capped = list(image_urls[:10])
+        if not self._preencode_lock.acquire(blocking=False):
+            return {"ok": True, "skipped": "busy"}
+        to_encode: list[str] = []
+        selected_digests: list[str] = []
+        try:
+            with self._lock:
+                for url in capped:
+                    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
+                    if digest in self._preencoded_hashes or digest in self._preencode_inflight:
+                        continue
+                    if digest in selected_digests:
+                        continue
+                    selected_digests.append(digest)
+                    to_encode.append(url)
+                if not to_encode:
+                    return {"ok": True, "skipped": "already_preencoded"}
+                self._preencode_inflight.update(selected_digests)
+
+            started = time.monotonic()
+            data = json.dumps({"images": to_encode}, ensure_ascii=False).encode("utf-8")
+            request = urllib.request.Request(
+                base_url + "/soya/vision/preencode",
+                data=data,
+                method="POST",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=120.0) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            if isinstance(payload, dict) and payload.get("ok"):
+                with self._lock:
+                    for digest in selected_digests:
+                        self._preencoded_hashes[digest] = None
+                        self._preencoded_hashes.move_to_end(digest)
+                    while len(self._preencoded_hashes) > 64:
+                        self._preencoded_hashes.popitem(last=False)
+                encoded = int(payload.get("encoded") or 0)
+                cached = int(payload.get("cached") or 0)
+                if encoded > 0:
+                    LOGGER.info(
+                        "[SOYA Strata] Vision pre-encoded %d image(s) in %.2fs (cached=%d)",
+                        encoded,
+                        time.monotonic() - started,
+                        cached,
+                    )
+            return payload if isinstance(payload, dict) else {"ok": False, "skipped": "bad_response"}
+        except Exception as exc:
+            LOGGER.debug("[SOYA Strata] Vision pre-encode skipped: %s", exc)
+            return {"ok": False, "error": str(exc)}
+        finally:
+            with self._lock:
+                self._preencode_inflight.difference_update(selected_digests)
+            self._preencode_lock.release()
+
+    def _preencode_next_queued_prompt(self) -> None:
+        """Peek at ComfyUI's pending queue and pre-encode the next Strata vision prompt."""
+        try:
+            from server import PromptServer
+            from .soya_strata_vision import decode_local_llm_request
+
+            prompt_server = getattr(PromptServer, "instance", None)
+            prompt_queue = getattr(prompt_server, "prompt_queue", None) if prompt_server is not None else None
+            if prompt_queue is None:
+                return
+            _, pending = prompt_queue.get_current_queue_volatile()
+            for entry in sorted(pending, key=lambda item: item[0]):
+                graph = entry[2] if len(entry) > 2 and isinstance(entry[2], dict) else None
+                if not graph:
+                    continue
+                for node in graph.values():
+                    if not isinstance(node, dict) or node.get("class_type") != "SoyaStrataVision_mdsoya":
+                        continue
+                    inputs = node.get("inputs") or {}
+                    if inputs.get("preload_only"):
+                        continue
+                    prompt_json = inputs.get("prompt_json")
+                    if not isinstance(prompt_json, str) or not prompt_json.strip():
+                        continue
+                    images, _prompt, _history = decode_local_llm_request(prompt_json)
+                    if not images:
+                        continue
+                    urls = [f"data:{media_type};base64,{encoded}" for media_type, encoded in images]
+                    self.preencode_vision_images(urls)
+                    return
+        except Exception as exc:
+            LOGGER.debug("[SOYA Strata] Queued vision peek failed: %s", exc)
 
     def count_tokens(self, *, base_url: str, model_id: str, prompt: str,
                      images: list[tuple[str, str]]) -> int:
@@ -997,6 +1239,7 @@ class StrataRuntimeManager:
                     detail = exc.read().decode("utf-8", errors="replace")[:800]
                     raise RuntimeError(f"Strata 생성 요청 실패 (HTTP {exc.code}): {detail}") from None
                 session.set_cancel_callback(abort_stream)
+                preencode_dispatched = False
                 try:
                     while True:
                         if session.cancelled.is_set() or _comfy_interrupted():
@@ -1038,6 +1281,12 @@ class StrataRuntimeManager:
                                 if c_text:
                                     response_chunks.append(c_text)
                                     session.emit(phase="generating", response_delta=c_text, usage=usage or None)
+                                if (r_text or c_text) and not preencode_dispatched and self._vision_cpu_only:
+                                    preencode_dispatched = True
+                                    threading.Thread(
+                                        target=self._preencode_next_queued_prompt,
+                                        daemon=True,
+                                    ).start()
                 finally:
                     try:
                         response_obj.close()

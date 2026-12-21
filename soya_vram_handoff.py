@@ -6,6 +6,7 @@ import asyncio
 from functools import wraps
 import gc
 import logging
+import sys
 import threading
 
 import comfy.model_management as model_management
@@ -55,27 +56,80 @@ def release_local_llms(*, source: str, exclude: str | None = None, stop_servers:
     return results
 
 
+def _loaded_sibling(module_name: str):
+    pkg = __package__
+    if not pkg:
+        return None
+    return sys.modules.get(f"{pkg}.{module_name}")
+
+
+def clear_soya_ram_caches() -> list[str]:
+    """Clear RAM-resident caches owned by already-loaded Soya custom node modules."""
+    cleared: list[str] = []
+
+    def run_clear(module_name: str, label: str, action) -> None:
+        mod = _loaded_sibling(module_name)
+        if mod is None:
+            return
+        try:
+            action(mod)
+            cleared.append(label)
+        except Exception as exc:
+            LOGGER.warning("[SOYA LocalLLM] Failed clearing %s: %s", label, exc)
+
+    run_clear("soya_illustration_json_v2", "json_reuse", lambda m: m.clear_resolved_caches())
+    run_clear("soya_stable_model_reuse", "stable_model_reuse", lambda m: m.clear_stable_model_reuse_cache())
+    run_clear("soya_anima_tagger", "anima_tagger", lambda m: m._release_worker())
+    run_clear("soya_wd14_tagger", "wd14_tagger", lambda m: m.clear_model_cache())
+    run_clear(
+        "soya_snapref",
+        "snapref",
+        lambda m: (m.clear_ref_latent_cache(), m.clear_adapter_cache()),
+    )
+    run_clear(
+        "soya_snapref_moss",
+        "snapref_moss",
+        lambda m: (m.release_all_adapters(), m.release_cache(), m.clear_ref_latent_cache()),
+    )
+    run_clear("soya_moss_i2i_reference", "moss_i2i_ref", lambda m: m._clear_older_caches())
+    run_clear("soya_face_match_v2_core", "face_match_clip", lambda m: m._main_clip_cache.clear())
+    run_clear("soya_ipa_patch_maker", "ipa_patch_clip", lambda m: m._main_clip_cache.clear())
+
+    def clear_diag(mod) -> None:
+        with mod._STABLE_MODELS_LOCK:
+            mod._STABLE_MODELS.clear()
+
+    run_clear("soya_image_diagnostic", "image_diagnostic", clear_diag)
+    return cleared
+
+
 def evict_comfy_models_for_local_llm() -> None:
     """Synchronously free ComfyUI GPU and RAM-cached models before loading a local LLM."""
-    try:
-        from . import soya_workshop_vram
-        if soya_workshop_vram.is_enabled():
-            soya_workshop_vram.release_all_for_external_runtime()
-    except Exception as exc:
-        LOGGER.warning("[SOYA LocalLLM] Workshop VRAM release failed: %s", exc)
-    loaded = getattr(model_management, "current_loaded_models", None)
-    if loaded is not None and not loaded:
-        return
     previous = _is_evicting_comfy()
     _EVICTING_COMFY.active = True
     try:
+        workshop_vram = None
+        try:
+            from . import soya_workshop_vram
+            if soya_workshop_vram.is_enabled():
+                workshop_vram = soya_workshop_vram
+                workshop_vram.release_all_for_external_runtime()
+        except Exception as exc:
+            LOGGER.warning("[SOYA LocalLLM] Workshop VRAM release failed: %s", exc)
         model_management.unload_all_models()
+        if workshop_vram is not None:
+            try:
+                workshop_vram.detach_inactive_states()
+            except Exception as exc:
+                LOGGER.warning("[SOYA LocalLLM] Workshop VRAM detach failed: %s", exc)
+        clear_soya_ram_caches()
         gc.collect()
         model_management.soft_empty_cache()
         try:
             import torch
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
         except Exception:
             pass
     finally:
@@ -135,6 +189,7 @@ def _install_comfy_model_hooks() -> None:
         def unload_all_models(*args, **kwargs):
             result = original_unload(*args, **kwargs)
             if not _is_evicting_comfy():
+                clear_soya_ram_caches()
                 try:
                     release_local_llms(source="comfy_unload_all_models")
                 except Exception as exc:

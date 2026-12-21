@@ -15,6 +15,8 @@ import math
 import os
 import posixpath
 from pathlib import Path
+import threading
+import weakref
 
 from PIL import Image, ImageOps
 
@@ -266,6 +268,37 @@ def resolved_input_signature(value):
             value._version if isinstance(value, torch.Tensor) and not value.is_inference() else None)
 
 
+_RESOLVED_CACHE_NODES: "weakref.WeakSet" = weakref.WeakSet()
+_RESOLVED_CACHE_LOCK = threading.RLock()
+
+
+def _track_resolved_cache_node(node) -> None:
+    with _RESOLVED_CACHE_LOCK:
+        try:
+            _RESOLVED_CACHE_NODES.add(node)
+        except TypeError:
+            pass
+
+
+def clear_resolved_caches() -> int:
+    """Clear per-node resolved output caches registered via V2/batch reuse helpers."""
+    with _RESOLVED_CACHE_LOCK:
+        nodes = list(_RESOLVED_CACHE_NODES)
+        _RESOLVED_CACHE_NODES.clear()
+    cleared = 0
+    for node in nodes:
+        had_cache = False
+        if hasattr(node, "_resolved_cache") and getattr(node, "_resolved_cache") is not None:
+            node._resolved_cache = None
+            had_cache = True
+        if hasattr(node, "_resolved_lru_cache") and getattr(node, "_resolved_lru_cache") is not None:
+            node._resolved_lru_cache = None
+            had_cache = True
+        if had_cache:
+            cleared += 1
+    return cleared
+
+
 def reuse_resolved_output(node, inputs, execute, label):
     """Keep one resolved result, independent of transport JSON invalidation."""
     signature = resolved_input_signature(inputs)
@@ -278,6 +311,7 @@ def reuse_resolved_output(node, inputs, execute, label):
     del cached
     result = execute()
     node._resolved_cache = (signature, inputs, result)
+    _track_resolved_cache_node(node)
     logging.info("[Soya:JSONReuse] %s: updated", label)
     return result
 
@@ -307,6 +341,7 @@ def reuse_resolved_output_lru(node, inputs, execute, label, *, max_entries=MOSS_
     while len(entries) > limit:
         entries.popitem(last=False)
     node._resolved_lru_cache = (scope_sig, scope_inputs, entries)
+    _track_resolved_cache_node(node)
     logging.info("[Soya:JSONReuse] %s: updated (cache=%d/%d)", label, len(entries), limit)
     return result
 

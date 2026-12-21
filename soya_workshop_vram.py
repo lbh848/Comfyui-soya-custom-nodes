@@ -257,6 +257,8 @@ class _SwapModelState:
         self.stream_budget: int = 0
         self.streaming_hooks_active: bool = False
         self._wrapped_embeddings: list[tuple[Any, Any, bool]] = []
+        self._registered_module_ids: list[int] = []
+        self._finalizer: weakref.finalize | None = None
         self._decompose(real_model)
         self.recompute_gpu_bytes()
 
@@ -538,7 +540,10 @@ class BidirectionalSwapEngine:
         self._lock = threading.RLock()
         self._streams: dict[int, tuple[Any, Any]] = {}
         self._states: list[weakref.ReferenceType[_SwapModelState]] = []
-        self._module_registry: dict[int, tuple[weakref.ReferenceType[_SwapModelState], _SwapUnit]] = {}
+        self._module_registry: dict[
+            int,
+            tuple[weakref.ReferenceType[_SwapModelState], weakref.ReferenceType[_SwapUnit]],
+        ] = {}
         self._total_gpu_bytes: int = 0
         self._pinned_bytes_used: int = 0
         self._oom_backoff_bytes: int = 0
@@ -565,6 +570,95 @@ class BidirectionalSwapEngine:
             self._streams[idx] = pair
         return pair
 
+    def _prune_dead_registry_locked(self) -> int:
+        removed = 0
+        for mod_id, (state_ref, unit_ref) in list(self._module_registry.items()):
+            state = state_ref()
+            unit = unit_ref()
+            if state is None or unit is None or state.real_model() is None:
+                self._module_registry.pop(mod_id, None)
+                removed += 1
+        return removed
+
+    def _cleanup_registered_modules(
+        self,
+        state_ref: weakref.ReferenceType[_SwapModelState],
+        mod_ids: tuple[int, ...],
+    ) -> None:
+        with self._lock:
+            for mod_id in mod_ids:
+                existing = self._module_registry.get(mod_id)
+                if existing is not None and (
+                    existing[0] is state_ref or existing[0]() is None or existing[1]() is None
+                ):
+                    self._module_registry.pop(mod_id, None)
+            self._states = [
+                ref for ref in self._states
+                if (state := ref()) is not None and state.real_model() is not None
+            ]
+
+    def _detach_state_locked(self, state: _SwapModelState) -> None:
+        finalizer = state._finalizer
+        state._finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
+        state.remove_streaming_hooks()
+        state.clear_wrapped_embeddings()
+        for unit in state.units:
+            self._reap_unit_pending(unit, force=True)
+            if unit.pinned_bytes > 0:
+                self._pinned_bytes_used = max(0, self._pinned_bytes_used - unit.pinned_bytes)
+                unit.pinned_bytes = 0
+        for mod_id in state._registered_module_ids:
+            existing = self._module_registry.get(mod_id)
+            if existing is not None:
+                existing_state = existing[0]()
+                if existing_state is None or existing_state is state:
+                    self._module_registry.pop(mod_id, None)
+        state._registered_module_ids.clear()
+        real_model = state.real_model()
+        if real_model is not None and getattr(real_model, "_soya_workshop_vram_state", None) is state:
+            try:
+                delattr(real_model, "_soya_workshop_vram_state")
+            except Exception:
+                setattr(real_model, "_soya_workshop_vram_state", None)
+        state.recently_finished.clear()
+        state.active_unit = None
+        state.active_patcher_ref = None
+        state.module_to_unit.clear()
+        state.key_to_unit.clear()
+        state.block_units.clear()
+        state.pack_units.clear()
+        state.lazy_units.clear()
+        state.cpu_only_units.clear()
+        state.resident_small_unit = None
+        state.units.clear()
+        state.gpu_bytes = 0
+        self._states = [ref for ref in self._states if ref() is not None and ref() is not state]
+
+    def detach_inactive_states(self) -> int:
+        import comfy.model_management as model_management
+
+        with self._lock:
+            active_real_ids = {
+                id(lm.model.model)
+                for lm in getattr(model_management, "current_loaded_models", ())
+                if getattr(lm, "model", None) is not None and getattr(lm.model, "model", None) is not None
+            }
+            detached = 0
+            for state in list(self._live_states()):
+                real_model = state.real_model()
+                if real_model is None or id(real_model) not in active_real_ids:
+                    self._detach_state_locked(state)
+                    detached += 1
+            self._prune_dead_registry_locked()
+            self._recompute_global_gpu_bytes()
+            return detached
+
+    def live_state_count(self) -> int:
+        with self._lock:
+            return len(self._live_states())
+
     def _live_states(self) -> list[_SwapModelState]:
         alive: list[_SwapModelState] = []
         kept: list[weakref.ReferenceType[_SwapModelState]] = []
@@ -573,7 +667,10 @@ class BidirectionalSwapEngine:
             if state is not None and state.real_model() is not None:
                 alive.append(state)
                 kept.append(ref)
+        pruned = len(kept) < len(self._states)
         self._states = kept
+        if pruned:
+            self._prune_dead_registry_locked()
         return alive
 
     def _recompute_global_gpu_bytes(self) -> int:
@@ -586,8 +683,18 @@ class BidirectionalSwapEngine:
     def register_state_modules(self, state: _SwapModelState) -> None:
         state_ref = weakref.ref(state)
         self._states.append(state_ref)
+        mod_ids = list(state.module_to_unit.keys())
+        state._registered_module_ids = mod_ids
         for mod_id, unit in state.module_to_unit.items():
-            self._module_registry[mod_id] = (state_ref, unit)
+            self._module_registry[mod_id] = (state_ref, weakref.ref(unit))
+        real_model = state.real_model()
+        if real_model is not None:
+            state._finalizer = weakref.finalize(
+                real_model,
+                self._cleanup_registered_modules,
+                state_ref,
+                tuple(mod_ids),
+            )
 
     def get_or_create_state(self, real_model: Any) -> _SwapModelState:
         state = getattr(real_model, "_soya_workshop_vram_state", None)
@@ -1424,9 +1531,13 @@ class BidirectionalSwapEngine:
         entry = self._module_registry.get(id(module))
         if entry is None:
             return
-        state_ref, unit = entry
+        state_ref, unit_ref = entry
         state = state_ref()
-        if state is None or unit.kind != "block" or not state.has_offloaded_blocks():
+        unit = unit_ref()
+        if state is None or unit is None:
+            self._module_registry.pop(id(module), None)
+            return
+        if unit.kind != "block" or not state.has_offloaded_blocks():
             return
         patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
         device = patcher.load_device if patcher is not None else None
@@ -1440,9 +1551,13 @@ class BidirectionalSwapEngine:
         entry = self._module_registry.get(id(module))
         if entry is None:
             return
-        state_ref, unit = entry
+        state_ref, unit_ref = entry
         state = state_ref()
-        if state is None or unit.kind != "block":
+        unit = unit_ref()
+        if state is None or unit is None:
+            self._module_registry.pop(id(module), None)
+            return
+        if unit.kind != "block":
             return
         self.on_block_exit(state, unit)
 
@@ -1450,9 +1565,13 @@ class BidirectionalSwapEngine:
         entry = self._module_registry.get(id(module))
         if entry is None:
             return
-        state_ref, unit = entry
+        state_ref, unit_ref = entry
         state = state_ref()
-        if state is None or unit.kind == "cpu_only":
+        unit = unit_ref()
+        if state is None or unit is None:
+            self._module_registry.pop(id(module), None)
+            return
+        if unit.kind == "cpu_only":
             return
         dev = _normalize_device(device)
         if dev is None or dev.type != "cuda":
@@ -1626,6 +1745,7 @@ class BidirectionalSwapEngine:
                             real_model.device = patcher.offload_device
                 self._reap_all_pending(force=True)
                 self._recompute_global_gpu_bytes()
+            self._prune_dead_registry_locked()
             gc.collect()
             if torch.cuda.is_available():
                 try:
@@ -1687,6 +1807,20 @@ def release_all_for_external_runtime() -> int:
     if not (_ENABLED and _ENGINE is not None):
         return 0
     return _ENGINE.release_all_for_external_runtime()
+
+
+def detach_inactive_states() -> int:
+    """Detach swap tracking state for models no longer in ComfyUI's loaded list."""
+    if not (_ENABLED and _ENGINE is not None):
+        return 0
+    return _ENGINE.detach_inactive_states()
+
+
+def live_state_count() -> int:
+    """Return the number of live models currently tracked by WorkshopVRAM."""
+    if not (_ENABLED and _ENGINE is not None):
+        return 0
+    return _ENGINE.live_state_count()
 
 
 def _should_activate() -> bool:
@@ -1791,13 +1925,15 @@ def install_workshop_vram_manager() -> bool:
             free_memory_hook._orig = orig_free
             model_management.free_memory = free_memory_hook
 
-        # 3. unload_all_models hook (cleanly release VRAM + pinned RAM)
+        # 3. unload_all_models hook (cleanly release VRAM + pinned RAM, then detach unloaded states)
         orig_unload_all = model_management.unload_all_models
         if not getattr(orig_unload_all, "_soya_workshop_vram", False):
             @wraps(orig_unload_all)
             def unload_all_models_hook(*args, **kwargs):
                 engine.release_all_for_external_runtime()
-                return orig_unload_all(*args, **kwargs)
+                result = orig_unload_all(*args, **kwargs)
+                engine.detach_inactive_states()
+                return result
 
             unload_all_models_hook._soya_workshop_vram = True
             unload_all_models_hook._orig = orig_unload_all
