@@ -182,6 +182,26 @@ class _TensorEntry:
     nbytes: int
 
 
+def _wrap_parameter(value: Any) -> Any:
+    """Wrap ``value`` as a non-trainable Parameter without cloning QuantizedTensor params."""
+    import torch
+
+    if isinstance(value, torch.nn.Parameter):
+        return value
+    if _is_quantized_tensor(value):
+        # ``torch.nn.Parameter(qt, requires_grad=False)`` invokes ``qt.detach()``,
+        # whose ``comfy_kitchen`` handler clones every tensor field in ``qt._params``.
+        # Running that while an async D2H/H2D copy is still in flight reads unwritten
+        # or recycled pinned memory on CPU and drops the pinned DMA buffer mid-transfer.
+        value.requires_grad_(False)
+        value._is_param = True
+        if isinstance(value, torch.nn.Parameter):
+            return value
+        if torch.cuda.is_available():
+            torch.cuda.current_stream().synchronize()
+    return torch.nn.Parameter(value, requires_grad=False)
+
+
 @dataclass
 class _SwapUnit:
     unit_id: int
@@ -206,14 +226,11 @@ class _SwapUnit:
         return slot.module._buffers.get(slot.attr_name)
 
     def assign_tensor(self, entry: _TensorEntry, value: Any) -> None:
-        import torch
-
+        param = None
         for slot in entry.slots:
             if slot.kind == "param":
-                if isinstance(value, torch.nn.Parameter):
-                    param = value
-                else:
-                    param = torch.nn.Parameter(value, requires_grad=False)
+                if param is None:
+                    param = _wrap_parameter(value)
                 slot.module._parameters[slot.attr_name] = param
             else:
                 slot.module._buffers[slot.attr_name] = value
@@ -435,7 +452,9 @@ class _SwapModelState:
             unit.location = "gpu" if gpu_found else "cpu"
         old_gpu = old_nbytes if old_location == "gpu" else 0
         new_gpu = unit.nbytes if unit.location == "gpu" else 0
-        return new_gpu - old_gpu
+        delta = new_gpu - old_gpu
+        self.gpu_bytes = max(0, self.gpu_bytes + delta)
+        return delta
 
     def recompute_gpu_bytes(self) -> int:
         total = 0
@@ -702,6 +721,7 @@ class BidirectionalSwapEngine:
         device: Any,
     ) -> bool:
         """Revert patched keys in ``unit`` to ``patcher.backup`` on CPU to save RAM."""
+        import torch
         import comfy.utils
 
         if patcher is None or not getattr(patcher, "backup", None):
@@ -709,18 +729,25 @@ class BidirectionalSwapEngine:
         backed_keys = [key for key in unit.patch_keys if key in patcher.backup]
         if not backed_keys:
             return False
-        self._sync_device_streams(device)
+        dev = _normalize_device(device)
+        if dev is not None and dev.type == "cuda":
+            try:
+                torch.cuda.current_stream(dev).synchronize()
+            except Exception:
+                pass
+        self._sync_device_streams(dev)
         self._reap_unit_pending(unit, force=True)
         real_model = state.real_model()
         if real_model is None:
             return False
-        for key in backed_keys:
-            bk = patcher.backup[key]
-            target = bk.weight.to(device="cpu")
-            if bk.inplace_update:
-                comfy.utils.copy_to_param(real_model, key, target)
-            else:
-                comfy.utils.set_attr_param(real_model, key, target)
+        with torch.inference_mode(False), torch.no_grad():
+            for key in backed_keys:
+                bk = patcher.backup[key]
+                target = bk.weight.to(device="cpu")
+                if bk.inplace_update:
+                    comfy.utils.copy_to_param(real_model, key, target)
+                else:
+                    comfy.utils.set_attr_param(real_model, key, target)
         unit.patched_uuid = None
         return True
 
@@ -752,21 +779,24 @@ class BidirectionalSwapEngine:
                 if self._restore_unit_from_backup_to_cpu(patcher, state, unit, dev):
                     # Move any remaining non-backed tensors in the unit to CPU normally.
                     old_gpu = unit.nbytes
-                    for entry in unit.entries:
-                        tensor = unit.current_tensor(entry)
-                        if tensor is None or _tensor_is_meta(tensor):
-                            continue
-                        if _tensor_device(tensor).type == "cuda":
+                    with torch.inference_mode(False), torch.no_grad():
+                        for entry in unit.entries:
+                            tensor = unit.current_tensor(entry)
+                            if tensor is None or _tensor_is_meta(tensor):
+                                continue
                             inners, ctx, size, stride = _extract_inners(tensor)
-                            cpu_inners = {k: v.to(device="cpu") for k, v in inners.items()}
-                            moved = (
-                                cpu_inners["_raw"]
-                                if ctx is None
-                                else _QuantizedTensor.__tensor_unflatten__(cpu_inners, ctx, size, stride)
-                            )
-                            unit.assign_tensor(entry, moved)
+                            if any(v.device.type == "cuda" for v in inners.values()):
+                                cpu_inners = {k: v.to(device="cpu") for k, v in inners.items()}
+                                moved = (
+                                    cpu_inners["_raw"]
+                                    if ctx is None
+                                    else _QuantizedTensor.__tensor_unflatten__(cpu_inners, ctx, size, stride)
+                                )
+                                unit.assign_tensor(entry, moved)
                     delta = state.refresh_unit_slots(unit)
                     self._total_gpu_bytes = max(0, self._total_gpu_bytes + delta)
+                    if unit in state.recently_finished:
+                        state.recently_finished.remove(unit)
                     real_model = state.real_model()
                     if real_model is not None:
                         real_model.model_loaded_weight_memory = state.gpu_bytes
@@ -782,14 +812,14 @@ class BidirectionalSwapEngine:
         new_pinned = 0
         old_nbytes = unit.nbytes
 
-        with torch.cuda.stream(d2h_stream):
+        with torch.inference_mode(False), torch.no_grad(), torch.cuda.stream(d2h_stream):
             for entry in unit.entries:
                 tensor = unit.current_tensor(entry)
                 if tensor is None or _tensor_is_meta(tensor):
                     continue
-                if _tensor_device(tensor).type != "cuda":
-                    continue
                 inners, ctx, size, stride = _extract_inners(tensor)
+                if not any(v.device.type == "cuda" for v in inners.values()):
+                    continue
                 cpu_inners: dict[str, Any] = {}
                 for key, src in inners.items():
                     if src.device.type != "cuda":
@@ -849,7 +879,7 @@ class BidirectionalSwapEngine:
         old_pinned = unit.pinned_bytes
         unit.pinned_bytes = 0
 
-        with torch.cuda.stream(h2d_stream):
+        with torch.inference_mode(False), torch.no_grad(), torch.cuda.stream(h2d_stream):
             for entry in unit.entries:
                 tensor = unit.current_tensor(entry)
                 if tensor is None or _tensor_is_meta(tensor):
@@ -1564,26 +1594,27 @@ class BidirectionalSwapEngine:
                         if unit.pinned_bytes > 0:
                             self._reap_unit_pending(unit, force=True)
                             old_pinned = unit.pinned_bytes
-                            for entry in unit.entries:
-                                tensor = unit.current_tensor(entry)
-                                if tensor is None or _tensor_is_meta(tensor):
-                                    continue
-                                inners, ctx, size, stride = _extract_inners(tensor)
-                                if any(v.device.type == "cpu" and v.is_pinned() for v in inners.values()):
-                                    pageable_inners = {
-                                        k: (
-                                            v.clone(memory_format=torch.contiguous_format)
-                                            if v.device.type == "cpu" and v.is_pinned()
-                                            else v
+                            with torch.inference_mode(False), torch.no_grad():
+                                for entry in unit.entries:
+                                    tensor = unit.current_tensor(entry)
+                                    if tensor is None or _tensor_is_meta(tensor):
+                                        continue
+                                    inners, ctx, size, stride = _extract_inners(tensor)
+                                    if any(v.device.type == "cpu" and v.is_pinned() for v in inners.values()):
+                                        pageable_inners = {
+                                            k: (
+                                                v.clone(memory_format=torch.contiguous_format)
+                                                if v.device.type == "cpu" and v.is_pinned()
+                                                else v
+                                            )
+                                            for k, v in inners.items()
+                                        }
+                                        moved = (
+                                            pageable_inners["_raw"]
+                                            if ctx is None
+                                            else _QuantizedTensor.__tensor_unflatten__(pageable_inners, ctx, size, stride)
                                         )
-                                        for k, v in inners.items()
-                                    }
-                                    moved = (
-                                        pageable_inners["_raw"]
-                                        if ctx is None
-                                        else _QuantizedTensor.__tensor_unflatten__(pageable_inners, ctx, size, stride)
-                                    )
-                                    unit.assign_tensor(entry, moved)
+                                        unit.assign_tensor(entry, moved)
                             unit.pinned_bytes = 0
                             self._pinned_bytes_used = max(0, self._pinned_bytes_used - old_pinned)
                     self._sync_device_streams(dev)
