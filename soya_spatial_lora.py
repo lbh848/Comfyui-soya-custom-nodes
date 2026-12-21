@@ -70,6 +70,51 @@ def _token_weights(masks, latent_shape, patch_spatial, patch_temporal):
     return torch.cat((background, weights))
 
 
+def _feather_token_weights(weights, latent_shape, patch_spatial, patch_temporal, passes=2):
+    """Smooth mask transitions across neighboring patch tokens while preserving sum=1."""
+    if weights.shape[0] <= 1 or passes <= 0:
+        return weights
+    t, h, w = latent_shape
+    h_tokens = math.ceil(h / patch_spatial)
+    w_tokens = math.ceil(w / patch_spatial)
+    temporal = math.ceil(t / patch_temporal)
+    if temporal * h_tokens * w_tokens != weights.shape[1]:
+        return weights
+    n_fg = weights.shape[0] - 1
+    fg = weights[1:].float().reshape(n_fg, temporal, h_tokens, w_tokens)
+    for _ in range(int(passes)):
+        fg = F.avg_pool2d(
+            F.pad(fg, (1, 1, 1, 1), mode="replicate"),
+            kernel_size=3,
+            stride=1,
+        )
+    fg = fg.reshape(n_fg, -1)
+    fg = fg / fg.sum(0, keepdim=True).clamp(min=1.0)
+    bg = (1.0 - fg.sum(0, keepdim=True)).clamp(min=0.0)
+    return torch.cat((bg, fg), dim=0).to(dtype=weights.dtype)
+
+
+def _build_feathered_cross_attention_bias(weights, lengths, device, dtype):
+    """Convert soft token weights [N, S] into log-probability cross-attention bias."""
+    num_slots, seq_len = weights.shape
+    total_len = sum(lengths)
+    bias = torch.full((1, 1, seq_len, total_len), float("-inf"), device=device, dtype=dtype)
+    start = 0
+    for slot_idx in range(min(num_slots, len(lengths))):
+        length = lengths[slot_idx]
+        end = start + length
+        if length > 0:
+            w = weights[slot_idx].to(device=device, dtype=torch.float32)
+            slot_bias = torch.where(
+                w > 1e-4,
+                torch.log(w.clamp(min=1e-4)),
+                torch.full_like(w, float("-inf")),
+            ).to(dtype=dtype)
+            bias[:, :, :, start:end] = slot_bias.reshape(1, 1, seq_len, 1)
+        start = end
+    return bias
+
+
 def _route_residual(x, output, adapter, role, slot, weights, text_lengths):
     if slot is None:
         return output + adapter.h(x, output)
@@ -111,10 +156,12 @@ class _SpatialRuntime:
         snapref=None,
         *,
         self_mask_strength=0.0,
-        self_mask_hard_sigma=0.50,
-        self_mask_soft_sigma=0.25,
+        self_mask_hard_sigma=0.80,
+        self_mask_soft_sigma=0.65,
         bg_to_fg_bias=0.0,
         align_snapref_rope=False,
+        feather_passes=0,
+        cross_release_sigma=0.0,
     ):
         self.conditioning = conditioning
         self.patches = patches  # CPU adapters, keyed by native model path
@@ -122,6 +169,7 @@ class _SpatialRuntime:
         self.adapters = {}
         self.layouts = {}
         self.self_biases = {}
+        self.unified_cross_biases = {}
         self.forward_count = 0
         self.latent_format = latent_format
         self.tracker = None
@@ -132,6 +180,8 @@ class _SpatialRuntime:
         self.self_mask_soft_sigma = float(self_mask_soft_sigma)
         self.bg_to_fg_bias = float(bg_to_fg_bias)
         self.align_snapref_rope = bool(align_snapref_rope)
+        self.feather_passes = int(feather_passes)
+        self.cross_release_sigma = float(cross_release_sigma)
         self.hard_sigma = None
         self.soft_sigma = None
         self.region_boxes = {}
@@ -153,6 +203,7 @@ class _SpatialRuntime:
         self.adapters.clear()
         self.layouts.clear()
         self.self_biases.clear()
+        self.unified_cross_biases.clear()
         if self.snapref is not None:
             self.snapref.clear()
         if self.tracker is not None:
@@ -197,6 +248,30 @@ class _SpatialRuntime:
         self.self_biases.clear()
         return 0.0, False
 
+    def is_cross_released(self, options):
+        if (
+            self.cross_release_sigma <= 0.0
+            or len(self.conditioning.region_masks) != 1
+            or self.hard_sigma is None
+        ):
+            return False
+        sigmas = options.get("sigmas")
+        if sigmas is None or sigmas.numel() == 0:
+            return False
+        sigma = float(sigmas.max().detach().cpu().item())
+        return sigma < self.cross_release_sigma
+
+    def unified_cross_bias(self, lengths, device, dtype):
+        key = (tuple(lengths), device, dtype)
+        if key not in self.unified_cross_biases:
+            bias = torch.full((1, 1, 1, sum(lengths)), float("-inf"), device=device, dtype=dtype)
+            start = lengths[0]
+            end = start + lengths[1]
+            if end > start:
+                bias[:, :, :, start:end] = 0.0
+            self.unified_cross_biases[key] = bias
+        return self.unified_cross_biases[key]
+
     def self_bias(self, base_weights, shape, dit, device, dtype, strength):
         if strength <= 0.0:
             return None
@@ -214,6 +289,7 @@ class _SpatialRuntime:
             dtype,
             round(float(strength), 4),
             round(float(self.bg_to_fg_bias), 4),
+            self.feather_passes,
         )
         if key not in self.self_biases:
             bias = _build_flux_self_attention_bias(
@@ -221,10 +297,24 @@ class _SpatialRuntime:
             )
             bg_mask = is_bg[0]
             fg_mask = ~bg_mask
-            if bg_mask.any() and fg_mask.any() and self.bg_to_fg_bias > -1e9:
-                ratio = float(strength) / max(self.self_mask_strength, 1e-6)
-                bias = bias.clone()
-                bias[:, :, bg_mask[:, None] & fg_mask[None, :]] = float(self.bg_to_fg_bias) * ratio
+            if bg_mask.any() and fg_mask.any():
+                cloned = False
+                if self.bg_to_fg_bias > -1e9:
+                    ratio = float(strength) / max(self.self_mask_strength, 1e-6)
+                    bias = bias.clone()
+                    cloned = True
+                    bias[:, :, bg_mask[:, None] & fg_mask[None, :]] = float(self.bg_to_fg_bias) * ratio
+                if self.feather_passes > 0:
+                    rim = fg_mask & (fg_total[0] < 0.99)
+                    if rim.any():
+                        if not cloned:
+                            bias = bias.clone()
+                        rim_idx = torch.nonzero(rim, as_tuple=False).flatten()
+                        bg_idx = torch.nonzero(bg_mask, as_tuple=False).flatten()
+                        rim_penalty = (
+                            -8.0 * fg_total[0, rim_idx].float() * float(strength)
+                        ).to(dtype=dtype).reshape(1, 1, -1, 1)
+                        bias[:, :, rim_idx[:, None], bg_idx[None, :]] = rim_penalty
             self.self_biases[key] = bias
         return self.self_biases[key]
 
@@ -254,9 +344,15 @@ class _SpatialRuntime:
             weights = _token_weights(
                 self.conditioning.region_masks, shape, dit.patch_spatial, dit.patch_temporal,
             ).to(device=device, dtype=dtype)
-            bias = _build_flux_cross_attention_bias(
-                weights > 1e-6, lengths, "uncovered_only", device, dtype,
-            )
+            if self.feather_passes > 0:
+                weights = _feather_token_weights(
+                    weights, shape, dit.patch_spatial, dit.patch_temporal, passes=self.feather_passes,
+                )
+                bias = _build_feathered_cross_attention_bias(weights, lengths, device, dtype)
+            else:
+                bias = _build_flux_cross_attention_bias(
+                    weights > 1e-6, lengths, "uncovered_only", device, dtype,
+                )
             self.layouts[key] = weights, bias
         return self.layouts[key]
 
@@ -408,10 +504,15 @@ def _diffusion_wrapper(executor, *args, **kwargs):
                 is_full = idx.numel() == seq_len
                 slot_w = weights[slot].reshape(1, -1, 1) if is_full else weights[slot, idx].reshape(1, -1, 1)
                 slot_indices[slot] = (idx, slot_w, is_full)
+        cross_bias = (
+            runtime.unified_cross_bias(lengths, context.device, context.dtype)
+            if runtime.is_cross_released(options)
+            else bias
+        )
         for index, block in enumerate(dit.blocks):
             attention = block.cross_attn
             attention_ops.append((attention, attention.attn_op))
-            attention.attn_op = partial(_masked_attn_op, attn_bias=bias)
+            attention.attn_op = partial(_masked_attn_op, attn_bias=cross_bias)
             block_style_ref = style_references[index] if style_references is not None else None
             if references or block_style_ref is not None:
                 attention = block.self_attn
@@ -468,7 +569,9 @@ def _sample_wrapper(executor, *args, **kwargs):
                     f"sigma0={float(sigmas[0].item()):.4f}, last_step_sigma={float(sigmas[-2].item()):.4f}, "
                     f"hard_sigma={runtime.hard_sigma}, soft_sigma={runtime.soft_sigma}, "
                     f"strength={runtime.self_mask_strength}, "
-                    f"bg_to_fg_bias={runtime.bg_to_fg_bias}"
+                    f"bg_to_fg_bias={runtime.bg_to_fg_bias}, "
+                    f"feather_passes={runtime.feather_passes}, "
+                    f"cross_release_sigma={runtime.cross_release_sigma}"
                 )
         if runtime.tracker is not None:
             from .soya_face_tracking import observation_steps
@@ -509,10 +612,12 @@ def apply_spatial_loras(
     face_tracking=False,
     snapref=None,
     self_mask_strength=0.0,
-    self_mask_hard_sigma=0.50,
-    self_mask_soft_sigma=0.25,
+    self_mask_hard_sigma=0.80,
+    self_mask_soft_sigma=0.65,
     bg_to_fg_bias=0.0,
     align_snapref_rope=False,
+    feather_passes=0,
+    cross_release_sigma=0.0,
 ):
     """Return a spatially routed clone; never merge or change incoming weights."""
     try:
@@ -570,6 +675,8 @@ def apply_spatial_loras(
             self_mask_soft_sigma=self_mask_soft_sigma,
             bg_to_fg_bias=bg_to_fg_bias,
             align_snapref_rope=align_snapref_rope,
+            feather_passes=feather_passes,
+            cross_release_sigma=cross_release_sigma,
         )
         patched = model.clone()
         patched.model_options.setdefault("transformer_options", {})[_KEY] = runtime

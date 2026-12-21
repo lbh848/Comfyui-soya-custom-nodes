@@ -999,9 +999,11 @@ class SoyaFirstSampler_mdsoya:
             if is_low_cfg or is_area_limit:
                 spatial_kwargs.update(
                     self_mask_strength=1.0,
-                    self_mask_hard_sigma=0.50,
-                    self_mask_soft_sigma=0.25,
+                    self_mask_hard_sigma=0.80,
+                    self_mask_soft_sigma=0.65,
                     bg_to_fg_bias=0.0,
+                    feather_passes=2,
+                    cross_release_sigma=0.45 if (is_area_limit and payload["char_num"] == 1) else 0.0,
                 )
             print(
                 "[1st sampler] 마스크 임베딩 격리 설정: "
@@ -1010,6 +1012,8 @@ class SoyaFirstSampler_mdsoya:
                 f"hard_sigma={spatial_kwargs.get('self_mask_hard_sigma', 0.0)}, "
                 f"soft_sigma={spatial_kwargs.get('self_mask_soft_sigma', 0.0)}, "
                 f"bg_to_fg_bias={spatial_kwargs.get('bg_to_fg_bias', 0.0)}, "
+                f"feather_passes={spatial_kwargs.get('feather_passes', 0)}, "
+                f"cross_release_sigma={spatial_kwargs.get('cross_release_sigma', 0.0)}, "
                 f"align_snapref_rope={spatial_kwargs['align_snapref_rope']}"
             )
             regional_model = apply_spatial_loras(
