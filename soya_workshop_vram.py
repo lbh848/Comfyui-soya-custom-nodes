@@ -1289,6 +1289,7 @@ class BidirectionalSwapEngine:
                 LOGGER.warning("[Soya:WorkshopVRAM] Local LLM handoff before load failed: %s", exc)
 
         model_management.cleanup_models_gc()
+        _prune_dead_loaded_models()
 
         # Order-preserving dedup matching ComfyUI core.
         models_temp: dict[Any, None] = {}
@@ -1354,13 +1355,16 @@ class BidirectionalSwapEngine:
                     for lm in models_to_load:
                         to_unload = [
                             i for i in range(len(model_management.current_loaded_models))
-                            if lm.model.is_clone(model_management.current_loaded_models[i].model)
+                            if model_management.current_loaded_models[i].model is not None
+                            and lm.model.is_clone(model_management.current_loaded_models[i].model)
                         ]
                         for i in reversed(to_unload):
                             old = model_management.current_loaded_models.pop(i)
-                            old.model.detach(unpatch_all=False)
+                            if old.model is not None:
+                                old.model.detach(unpatch_all=False)
                             if old.model_finalizer is not None:
                                 old.model_finalizer.detach()
+                                old.model_finalizer = None
 
                     active_pairs: list[tuple[Any, _SwapModelState]] = []
                     for lm in models_to_load:
@@ -1421,7 +1425,7 @@ class BidirectionalSwapEngine:
                     for lm, (patcher, state) in zip(models_to_load, active_pairs):
                         real_model = patcher.model
                         lm.real_model = weakref.ref(real_model)
-                        if lm.model_finalizer is None:
+                        if lm.model_finalizer is None or not lm.model_finalizer.alive:
                             lm.model_finalizer = weakref.finalize(real_model, model_management.cleanup_models)
                             lm.model_finalizer.atexit = False
                         for callback in patcher.get_all_callbacks(CallbacksMP.ON_LOAD):
@@ -1783,6 +1787,32 @@ class BidirectionalSwapEngine:
         return original_unpatch(patcher, device_to=device_to, unpatch_weights=unpatch_weights)
 
 
+def _prune_dead_loaded_models() -> int:
+    """Remove LoadedModel entries whose weak-referenced real_model is missing or collected."""
+    import comfy.model_management as model_management
+
+    loaded = getattr(model_management, "current_loaded_models", None)
+    if not isinstance(loaded, list):
+        return 0
+    removed = 0
+    for i in range(len(loaded) - 1, -1, -1):
+        lm = loaded[i]
+        real_ref = getattr(lm, "real_model", None)
+        if real_ref is None or real_ref() is None:
+            finalizer = getattr(lm, "model_finalizer", None)
+            if finalizer is not None:
+                try:
+                    finalizer.detach()
+                except Exception:
+                    pass
+                lm.model_finalizer = None
+            loaded.pop(i)
+            removed += 1
+    if removed:
+        LOGGER.info("[Soya:WorkshopVRAM] Pruned %d dead LoadedModel entries.", removed)
+    return removed
+
+
 def on_module_enter(module: Any) -> None:
     """Public hook for forward paths that call a layer's submodules directly."""
     if _ENABLED and _ENGINE is not None:
@@ -1912,6 +1942,7 @@ def install_workshop_vram_manager() -> bool:
                             ]
                             if candidates:
                                 engine.offload_models(candidates, dev, memory_to_free=need)
+                _prune_dead_loaded_models()
                 return orig_free(
                     memory_required,
                     device,
@@ -1931,6 +1962,7 @@ def install_workshop_vram_manager() -> bool:
             @wraps(orig_unload_all)
             def unload_all_models_hook(*args, **kwargs):
                 engine.release_all_for_external_runtime()
+                _prune_dead_loaded_models()
                 result = orig_unload_all(*args, **kwargs)
                 engine.detach_inactive_states()
                 return result
