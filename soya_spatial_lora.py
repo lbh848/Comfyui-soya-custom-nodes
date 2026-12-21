@@ -16,10 +16,8 @@ import torch.nn.functional as F
 import comfy.sd
 import comfy.patcher_extension
 import comfy.model_management
-from comfy.ldm.modules.attention import AttentionTensorContainer
 
 from .soya_character_lora import _merged_path_reason
-from .soya_nag import _positive_rows, apply_nag_math
 from .soya_snapref import _adapter_memory, _device_adapter, _masked_reference_attention
 from .anima_regional_conditioning import (
     AnimaConditioningRegionChain,
@@ -92,54 +90,16 @@ def _route_residual(x, output, adapter, role, slot, weights, text_lengths):
     return output + adapter.h(x, output) * gate
 
 
-def _spatial_cross_attn_op(
-    q,
-    k,
-    v,
-    transformer_options=None,
-    attn_bias=None,
-    preferred_attention=None,
-    bg_indices=None,
-    bg_len=0,
-    flags=None,
-    repel_scale=1.0,
-    repel_alpha=0.0,
-    repel_tau=2.5,
-):
-    if isinstance(q, AttentionTensorContainer):
-        q, k, v = q.take(), k.take(), v.take()
-    out = _masked_attn_op(
-        q, k, v,
-        transformer_options=transformer_options,
-        attn_bias=attn_bias,
-        preferred_attention=preferred_attention,
-    )
-    if (
-        bg_indices is None
-        or bg_indices.numel() == 0
-        or bg_len >= k.shape[1]
-        or repel_alpha <= 0.0
-        or repel_scale <= 1.0
-    ):
-        return out
-    pos_rows, _ = _positive_rows(flags, q.shape[0])
-    if not pos_rows:
-        return out
-    row_idx = torch.as_tensor(pos_rows, dtype=torch.long, device=q.device)
-    q_bg = q.index_select(0, row_idx).index_select(1, bg_indices)
-    k_char = k.index_select(0, row_idx)[:, bg_len:]
-    v_char = v.index_select(0, row_idx)[:, bg_len:]
-    out_char = _masked_attn_op(
-        q_bg, k_char, v_char,
-        transformer_options=transformer_options,
-        attn_bias=None,
-        preferred_attention=preferred_attention,
-    )
-    out = out.clone()
-    out_bg = out.index_select(0, row_idx).index_select(1, bg_indices)
-    guided = apply_nag_math(out_bg, out_char, repel_scale, repel_alpha, repel_tau)
-    out[row_idx[:, None], bg_indices[None, :]] = guided
-    return out
+def _face_escaped_region(tracker):
+    if tracker is None or not tracker.faces:
+        return False
+    for subject, box in tracker.faces.items():
+        if subject >= len(tracker.regions):
+            continue
+        rx, ry, rw, rh = tracker.regions[subject]
+        if box[0] < rx or box[1] < ry or box[2] > rx + rw or box[3] > ry + rh:
+            return True
+    return False
 
 
 class _SpatialRuntime:
@@ -151,11 +111,9 @@ class _SpatialRuntime:
         snapref=None,
         *,
         self_mask_strength=0.0,
-        self_mask_hard_frac=0.0,
-        self_mask_soft_frac=0.0,
-        bg_repel_scale=1.0,
-        bg_repel_alpha=0.0,
-        bg_repel_tau=2.5,
+        self_mask_hard_sigma=0.50,
+        self_mask_soft_sigma=0.25,
+        bg_to_fg_bias=0.0,
         align_snapref_rope=False,
     ):
         self.conditioning = conditioning
@@ -170,11 +128,9 @@ class _SpatialRuntime:
         self.snapref = snapref
         self.skip_text_hooks = False
         self.self_mask_strength = float(self_mask_strength)
-        self.self_mask_hard_frac = float(self_mask_hard_frac)
-        self.self_mask_soft_frac = float(self_mask_soft_frac)
-        self.bg_repel_scale = float(bg_repel_scale)
-        self.bg_repel_alpha = float(bg_repel_alpha)
-        self.bg_repel_tau = float(bg_repel_tau)
+        self.self_mask_hard_sigma = float(self_mask_hard_sigma)
+        self.self_mask_soft_sigma = float(self_mask_soft_sigma)
+        self.bg_to_fg_bias = float(bg_to_fg_bias)
         self.align_snapref_rope = bool(align_snapref_rope)
         self.hard_sigma = None
         self.soft_sigma = None
@@ -205,33 +161,26 @@ class _SpatialRuntime:
     def set_schedule(self, sigmas):
         self.hard_sigma = None
         self.soft_sigma = None
-        if self.self_mask_strength <= 0.0 and self.bg_repel_alpha <= 0.0:
+        if self.self_mask_strength <= 0.0:
             return
         total_steps = len(sigmas) - 1
         if total_steps < 1 or float(sigmas[0].item()) < 0.85:
             return
-        hard_steps = int(round(total_steps * self.self_mask_hard_frac)) if self.self_mask_hard_frac > 0.0 else 0
-        soft_steps = int(round(total_steps * self.self_mask_soft_frac)) if self.self_mask_soft_frac > 0.0 else 0
-        if (
-            total_steps >= 4
-            and self.self_mask_soft_frac > self.self_mask_hard_frac
-            and soft_steps == hard_steps
-            and hard_steps < total_steps
-        ):
-            soft_steps = hard_steps + 1
-        soft_steps = max(hard_steps, soft_steps)
-        if hard_steps <= 0:
-            self.hard_sigma = float("inf")
-        elif hard_steps >= total_steps:
-            self.hard_sigma = -float("inf")
-        else:
-            self.hard_sigma = 0.5 * (float(sigmas[hard_steps - 1].item()) + float(sigmas[hard_steps].item()))
-        if soft_steps <= 0:
-            self.soft_sigma = float("inf")
-        elif soft_steps >= total_steps:
-            self.soft_sigma = -float("inf")
-        else:
-            self.soft_sigma = 0.5 * (float(sigmas[soft_steps - 1].item()) + float(sigmas[soft_steps].item()))
+        last_step_sigma = float(sigmas[-2].item())
+        hard = (
+            max(self.self_mask_hard_sigma, last_step_sigma + 1e-4)
+            if (self.self_mask_hard_sigma > 0.0 and total_steps >= 2)
+            else float("inf")
+        )
+        soft = (
+            max(self.self_mask_soft_sigma, last_step_sigma + 1e-4)
+            if (self.self_mask_soft_sigma > 0.0 and total_steps >= 3)
+            else float("inf")
+        )
+        if soft > hard:
+            soft = hard
+        self.hard_sigma = hard
+        self.soft_sigma = soft
 
     def active_isolation(self, options):
         if self.hard_sigma is None and self.soft_sigma is None:
@@ -248,17 +197,35 @@ class _SpatialRuntime:
         self.self_biases.clear()
         return 0.0, False
 
-    def self_bias(self, weights, shape, dit, device, dtype, strength):
+    def self_bias(self, base_weights, shape, dit, device, dtype, strength):
         if strength <= 0.0:
             return None
-        if int((weights > 1e-6).any(dim=1).sum().item()) <= 1:
+        fg_total = base_weights[1:].sum(dim=0, keepdim=True)
+        is_bg = base_weights[:1] > fg_total
+        fg = (base_weights[1:] > 1e-6) & (~is_bg)
+        disjoint = torch.cat((is_bg, fg), dim=0)
+        if int(disjoint.any(dim=1).sum().item()) <= 1:
             return None
-        epoch = self.tracker.epoch if self.tracker is not None else 0
-        key = (tuple(shape), dit.patch_spatial, dit.patch_temporal, device, dtype, epoch, round(float(strength), 4))
+        key = (
+            tuple(shape),
+            dit.patch_spatial,
+            dit.patch_temporal,
+            device,
+            dtype,
+            round(float(strength), 4),
+            round(float(self.bg_to_fg_bias), 4),
+        )
         if key not in self.self_biases:
-            self.self_biases[key] = _build_flux_self_attention_bias(
-                weights > 1e-6, "uncovered_only", strength, device, dtype,
+            bias = _build_flux_self_attention_bias(
+                disjoint, "uncovered_only", strength, device, dtype,
             )
+            bg_mask = is_bg[0]
+            fg_mask = ~bg_mask
+            if bg_mask.any() and fg_mask.any() and self.bg_to_fg_bias > -1e9:
+                ratio = float(strength) / max(self.self_mask_strength, 1e-6)
+                bias = bias.clone()
+                bias[:, :, bg_mask[:, None] & fg_mask[None, :]] = float(self.bg_to_fg_bias) * ratio
+            self.self_biases[key] = bias
         return self.self_biases[key]
 
     def begin(self):
@@ -281,7 +248,7 @@ class _SpatialRuntime:
             ]
         return self.prepared[key]
 
-    def layout(self, shape, dit, device, dtype, lengths):
+    def base_layout(self, shape, dit, device, dtype, lengths):
         key = (tuple(shape), dit.patch_spatial, dit.patch_temporal, device, dtype, tuple(lengths))
         if key not in self.layouts:
             weights = _token_weights(
@@ -291,8 +258,11 @@ class _SpatialRuntime:
                 weights > 1e-6, lengths, "uncovered_only", device, dtype,
             )
             self.layouts[key] = weights, bias
-        original = self.layouts[key]
-        if self.tracker is not None:
+        return self.layouts[key]
+
+    def layout(self, shape, dit, device, dtype, lengths, *, allow_tracked=True):
+        original = self.base_layout(shape, dit, device, dtype, lengths)
+        if allow_tracked and self.tracker is not None:
             tracked = self.tracker.layout(
                 original[0], lengths, shape, dit, device, dtype, _build_flux_cross_attention_bias,
             )
@@ -378,14 +348,22 @@ def _diffusion_wrapper(executor, *args, **kwargs):
         contexts = runtime.contexts(dit, context.device, context.dtype)
         flags = options.get("cond_or_uncond", [0])
         unified, lengths = _unified_context(context, contexts, flags)
-        weights, bias = runtime.layout(x.shape[-3:], dit, context.device, context.dtype, lengths)
         self_strength, early_active = runtime.active_isolation(options)
-        self_bias = runtime.self_bias(weights, x.shape[-3:], dit, context.device, context.dtype, self_strength)
-        bg_indices = (
-            torch.nonzero(weights[0] > 1e-6, as_tuple=False).flatten()
-            if early_active and runtime.bg_repel_alpha > 0.0 and runtime.bg_repel_scale > 1.0 and len(lengths) > 1
-            else None
+        hard_active = (
+            early_active
+            and runtime.self_mask_strength > 0.0
+            and self_strength >= runtime.self_mask_strength
         )
+        base_weights, _ = runtime.base_layout(x.shape[-3:], dit, context.device, context.dtype, lengths)
+        if runtime.self_mask_strength > 0.0:
+            allow_tracked = (not hard_active) and _face_escaped_region(runtime.tracker)
+        else:
+            allow_tracked = True
+        weights, bias = runtime.layout(
+            x.shape[-3:], dit, context.device, context.dtype, lengths,
+            allow_tracked=allow_tracked,
+        )
+        self_bias = runtime.self_bias(base_weights, x.shape[-3:], dit, context.device, context.dtype, self_strength)
         references = (
             runtime.snapref.prepare(dit, x, region_boxes=runtime.region_boxes or None)
             if runtime.snapref is not None else {}
@@ -433,19 +411,7 @@ def _diffusion_wrapper(executor, *args, **kwargs):
         for index, block in enumerate(dit.blocks):
             attention = block.cross_attn
             attention_ops.append((attention, attention.attn_op))
-            if bg_indices is not None and bg_indices.numel() > 0:
-                attention.attn_op = partial(
-                    _spatial_cross_attn_op,
-                    attn_bias=bias,
-                    bg_indices=bg_indices,
-                    bg_len=lengths[0],
-                    flags=flags,
-                    repel_scale=runtime.bg_repel_scale,
-                    repel_alpha=runtime.bg_repel_alpha,
-                    repel_tau=runtime.bg_repel_tau,
-                )
-            else:
-                attention.attn_op = partial(_masked_attn_op, attn_bias=bias)
+            attention.attn_op = partial(_masked_attn_op, attn_bias=bias)
             block_style_ref = style_references[index] if style_references is not None else None
             if references or block_style_ref is not None:
                 attention = block.self_attn
@@ -496,6 +462,14 @@ def _sample_wrapper(executor, *args, **kwargs):
         sigmas = args[3] if len(args) > 3 else kwargs.get("sigmas")
         if sigmas is not None:
             runtime.set_schedule(sigmas)
+            if runtime.hard_sigma is not None or runtime.soft_sigma is not None:
+                print(
+                    f"[spatial LoRA] Mask isolation schedule: steps={len(sigmas) - 1}, "
+                    f"sigma0={float(sigmas[0].item()):.4f}, last_step_sigma={float(sigmas[-2].item()):.4f}, "
+                    f"hard_sigma={runtime.hard_sigma}, soft_sigma={runtime.soft_sigma}, "
+                    f"strength={runtime.self_mask_strength}, "
+                    f"bg_to_fg_bias={runtime.bg_to_fg_bias}"
+                )
         if runtime.tracker is not None:
             from .soya_face_tracking import observation_steps
             checkpoints = observation_steps(len(sigmas) - 1)
@@ -535,11 +509,9 @@ def apply_spatial_loras(
     face_tracking=False,
     snapref=None,
     self_mask_strength=0.0,
-    self_mask_hard_frac=0.25,
-    self_mask_soft_frac=0.35,
-    bg_repel_scale=1.0,
-    bg_repel_alpha=0.0,
-    bg_repel_tau=2.5,
+    self_mask_hard_sigma=0.50,
+    self_mask_soft_sigma=0.25,
+    bg_to_fg_bias=0.0,
     align_snapref_rope=False,
 ):
     """Return a spatially routed clone; never merge or change incoming weights."""
@@ -594,11 +566,9 @@ def apply_spatial_loras(
             model.model.latent_format if face_tracking else None,
             snapref,
             self_mask_strength=self_mask_strength,
-            self_mask_hard_frac=self_mask_hard_frac,
-            self_mask_soft_frac=self_mask_soft_frac,
-            bg_repel_scale=bg_repel_scale,
-            bg_repel_alpha=bg_repel_alpha,
-            bg_repel_tau=bg_repel_tau,
+            self_mask_hard_sigma=self_mask_hard_sigma,
+            self_mask_soft_sigma=self_mask_soft_sigma,
+            bg_to_fg_bias=bg_to_fg_bias,
             align_snapref_rope=align_snapref_rope,
         )
         patched = model.clone()

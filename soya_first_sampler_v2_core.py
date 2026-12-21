@@ -921,15 +921,36 @@ class SoyaFirstSampler_mdsoya:
                 spatial_conditionings.append(conditioning)
                 region_prompts.append(prompt)
 
-            raw_background_parts = (
-                payload["background_trigger_list"]
-                + payload["shared_before"]
-                + payload["shared_after"]
+            is_area_limit = bool(payload.get("mask_area_limit_enabled", False))
+            bg_text = payload["background_prompt"].strip()
+            _blank_bg_markers = (
+                "simple background",
+                "white background",
+                "transparent",
+                "plain background",
+                "solid background",
+                "blank background",
+                "empty background",
             )
-            if payload["char_num"] > 1 and payload["composition_prompt"]:
-                raw_background_parts.append(payload["composition_prompt"])
-            if payload["background_prompt"]:
-                raw_background_parts.append(payload["background_prompt"])
+            is_blank_asset_bg = (
+                is_area_limit
+                and payload["char_num"] == 1
+                and (not bg_text or any(marker in bg_text.casefold() for marker in _blank_bg_markers))
+            )
+            if is_blank_asset_bg:
+                raw_background_parts = (
+                    [bg_text] if bg_text else ["simple background", "white background"]
+                ) + ["empty background", "blank background", "no humans"]
+            else:
+                raw_background_parts = (
+                    payload["background_trigger_list"]
+                    + payload["shared_before"]
+                    + payload["shared_after"]
+                )
+                if payload["char_num"] > 1 and payload["composition_prompt"]:
+                    raw_background_parts.append(payload["composition_prompt"])
+                if payload["background_prompt"]:
+                    raw_background_parts.append(payload["background_prompt"])
             background_parts = []
             seen_bg_parts = set()
             for part in raw_background_parts:
@@ -942,6 +963,8 @@ class SoyaFirstSampler_mdsoya:
                 seen_bg_parts.add(key)
                 background_parts.append(cleaned)
             background_prompt = ", ".join(part for part in background_parts if part)
+            if is_blank_asset_bg:
+                print(f"[1st sampler] 마스크 여백 배경 프롬프트 정리: {background_prompt!r}")
             if not background_prompt:
                 raise ValueError(
                     "MULTI_CHAR.shared_tag에 배경용 공통 프롬프트가 없습니다"
@@ -972,30 +995,21 @@ class SoyaFirstSampler_mdsoya:
             if payload["panels"]:
                 print("[1st sampler] 컷별 인물 마스크 유지 · 얼굴 추적으로 영역 변경 생략")
             is_low_cfg = float(cfg) <= 2.5
-            is_area_limit = bool(payload.get("mask_area_limit_enabled", False))
             spatial_kwargs = {"align_snapref_rope": True}
-            if is_low_cfg:
+            if is_low_cfg or is_area_limit:
                 spatial_kwargs.update(
                     self_mask_strength=1.0,
-                    self_mask_hard_frac=0.25,
-                    self_mask_soft_frac=0.35,
-                    bg_repel_scale=2.0,
-                    bg_repel_alpha=0.25,
-                    bg_repel_tau=2.5,
-                )
-            elif is_area_limit:
-                spatial_kwargs.update(
-                    self_mask_strength=1.0,
-                    self_mask_hard_frac=0.20,
-                    self_mask_soft_frac=0.30,
+                    self_mask_hard_sigma=0.50,
+                    self_mask_soft_sigma=0.25,
+                    bg_to_fg_bias=0.0,
                 )
             print(
                 "[1st sampler] 마스크 임베딩 격리 설정: "
                 f"cfg={cfg}, low_cfg={is_low_cfg}, area_limit={is_area_limit}, "
                 f"self_mask_strength={spatial_kwargs.get('self_mask_strength', 0.0)}, "
-                f"hard_frac={spatial_kwargs.get('self_mask_hard_frac', 0.0)}, "
-                f"soft_frac={spatial_kwargs.get('self_mask_soft_frac', 0.0)}, "
-                f"bg_repel_alpha={spatial_kwargs.get('bg_repel_alpha', 0.0)}, "
+                f"hard_sigma={spatial_kwargs.get('self_mask_hard_sigma', 0.0)}, "
+                f"soft_sigma={spatial_kwargs.get('self_mask_soft_sigma', 0.0)}, "
+                f"bg_to_fg_bias={spatial_kwargs.get('bg_to_fg_bias', 0.0)}, "
                 f"align_snapref_rope={spatial_kwargs['align_snapref_rope']}"
             )
             regional_model = apply_spatial_loras(

@@ -467,11 +467,28 @@ def _encode_reference(adapter, dit, ref, context, target_hw, mode, record, regio
             y0, x0, y1, x1 = region_box
             mh = max(1.0, (y1 - y0) * target_hp)
             mw = max(1.0, (x1 - x0) * target_wp)
-            cy = 0.5 * (y0 + y1) * target_hp
+            scale = max(0.35, min(1.0, 0.90 * mh / max(hp, 1), 0.90 * mw / max(wp, 1)))
+            if y1 >= 0.99 and y0 > 0.01:
+                cy = (0.46 * y0 + 0.54 * y1) * target_hp
+            else:
+                cy = 0.5 * (y0 + y1) * target_hp
             cx = 0.5 * (x0 + x1) * target_wp
-            scale = max(0.35, min(1.0, mh / max(hp, 1), mw / max(wp, 1)))
-            h_coords = cy + (torch.arange(hp, device=ref.device, dtype=torch.float32) - (hp - 1) / 2.0) * scale
-            w_coords = cx + (torch.arange(wp, device=ref.device, dtype=torch.float32) - (wp - 1) / 2.0) * scale
+            half_h = 0.5 * (hp - 1) * scale
+            half_w = 0.5 * (wp - 1) * scale
+            top_lim = y0 * target_hp
+            bot_lim = y1 * target_hp
+            left_lim = x0 * target_wp
+            right_lim = x1 * target_wp
+            if cy + half_h > bot_lim:
+                cy -= (cy + half_h - bot_lim)
+            if cy - half_h < top_lim:
+                cy += (top_lim - (cy - half_h))
+            if cx + half_w > right_lim:
+                cx -= (cx + half_w - right_lim)
+            if cx - half_w < left_lim:
+                cx += (left_lim - (cx - half_w))
+            h_coords = (cy + (torch.arange(hp, device=ref.device, dtype=torch.float32) - (hp - 1) / 2.0) * scale).clamp(top_lim, bot_lim)
+            w_coords = (cx + (torch.arange(wp, device=ref.device, dtype=torch.float32) - (wp - 1) / 2.0) * scale).clamp(left_lim, right_lim)
             hh, ww = torch.meshgrid(h_coords, w_coords, indexing="ij")
         else:
             h0 = round(target_hp / 2 - hp / 2)
