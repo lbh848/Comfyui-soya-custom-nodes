@@ -1761,6 +1761,8 @@ class BidirectionalSwapEngine:
             return freed
 
     def handle_unpatch_model(self, original_unpatch, patcher: Any, device_to: Any = None, unpatch_weights: bool = True):
+        import torch
+
         real_model = getattr(patcher, "model", None)
         state = getattr(real_model, "_soya_workshop_vram_state", None) if real_model is not None else None
         if isinstance(state, _SwapModelState):
@@ -1774,7 +1776,8 @@ class BidirectionalSwapEngine:
                     if unit.pinned_bytes > 0:
                         self._pinned_bytes_used = max(0, self._pinned_bytes_used - unit.pinned_bytes)
                         unit.pinned_bytes = 0
-                result = original_unpatch(patcher, device_to=device_to, unpatch_weights=unpatch_weights)
+                with torch.inference_mode(False), torch.no_grad():
+                    result = original_unpatch(patcher, device_to=device_to, unpatch_weights=unpatch_weights)
                 if unpatch_weights:
                     state.applied_patches_uuid = None
                     for unit in state.units:
@@ -1784,7 +1787,8 @@ class BidirectionalSwapEngine:
                     state.active_unit = None
                 self._recompute_global_gpu_bytes()
                 return result
-        return original_unpatch(patcher, device_to=device_to, unpatch_weights=unpatch_weights)
+        with torch.inference_mode(False), torch.no_grad():
+            return original_unpatch(patcher, device_to=device_to, unpatch_weights=unpatch_weights)
 
 
 def _prune_dead_loaded_models() -> int:
@@ -1943,14 +1947,15 @@ def install_workshop_vram_manager() -> bool:
                             if candidates:
                                 engine.offload_models(candidates, dev, memory_to_free=need)
                 _prune_dead_loaded_models()
-                return orig_free(
-                    memory_required,
-                    device,
-                    keep_loaded=keep,
-                    for_dynamic=for_dynamic,
-                    pins_required=pins_required,
-                    ram_required=ram_required,
-                )
+                with torch.inference_mode(False), torch.no_grad():
+                    return orig_free(
+                        memory_required,
+                        device,
+                        keep_loaded=keep,
+                        for_dynamic=for_dynamic,
+                        pins_required=pins_required,
+                        ram_required=ram_required,
+                    )
 
             free_memory_hook._soya_workshop_vram = True
             free_memory_hook._orig = orig_free
@@ -1963,7 +1968,8 @@ def install_workshop_vram_manager() -> bool:
             def unload_all_models_hook(*args, **kwargs):
                 engine.release_all_for_external_runtime()
                 _prune_dead_loaded_models()
-                result = orig_unload_all(*args, **kwargs)
+                with torch.inference_mode(False), torch.no_grad():
+                    result = orig_unload_all(*args, **kwargs)
                 engine.detach_inactive_states()
                 return result
 
