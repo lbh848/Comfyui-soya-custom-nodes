@@ -994,20 +994,19 @@ class SoyaFirstSampler_mdsoya:
             face_tracking = payload["mask_render_version"] >= 5 and not payload["panels"]
             if payload["panels"]:
                 print("[1st sampler] 컷별 인물 마스크 유지 · 얼굴 추적으로 영역 변경 생략")
-            is_low_cfg = float(cfg) <= 2.5
-            spatial_kwargs = {"align_snapref_rope": True}
-            if is_low_cfg or is_area_limit:
+            spatial_kwargs = {"align_snapref_rope": is_area_limit}
+            if is_area_limit:
                 spatial_kwargs.update(
                     self_mask_strength=1.0,
                     self_mask_hard_sigma=0.80,
                     self_mask_soft_sigma=0.65,
                     bg_to_fg_bias=0.0,
                     feather_passes=2,
-                    cross_release_sigma=0.45 if (is_area_limit and payload["char_num"] == 1) else 0.0,
+                    cross_release_sigma=0.45 if payload["char_num"] == 1 else 0.0,
                 )
             print(
                 "[1st sampler] 마스크 임베딩 격리 설정: "
-                f"cfg={cfg}, low_cfg={is_low_cfg}, area_limit={is_area_limit}, "
+                f"cfg={cfg}, area_limit={is_area_limit}, "
                 f"self_mask_strength={spatial_kwargs.get('self_mask_strength', 0.0)}, "
                 f"hard_sigma={spatial_kwargs.get('self_mask_hard_sigma', 0.0)}, "
                 f"soft_sigma={spatial_kwargs.get('self_mask_soft_sigma', 0.0)}, "
