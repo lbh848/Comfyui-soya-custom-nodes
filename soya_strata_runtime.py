@@ -765,7 +765,7 @@ class StrataRuntimeManager:
             "    cfg['qwen4_mtp_spec'] = qwen4_fit.mtp_spec_k(p['gpu_name'])",
             "if vision_enabled:",
             "    vmode = str(p.get('vision_device') or 'auto').lower()",
-            "    use_gpu_vision = True if vmode == 'gpu' else (False if vmode == 'cpu' else float(p['vram_gib']) >= 24.0)",
+            "    use_gpu_vision = True if vmode == 'gpu' else (False if vmode == 'cpu' else float(p['vram_gib']) >= 15.5)",
             "    cfg['vision'] = {",
             "        'exe': str(vexe), 'mmproj': str(mmproj), 'model': p['trunk'],",
             "        'gpu': use_gpu_vision, 'max_tokens': 2048,",
