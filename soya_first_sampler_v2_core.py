@@ -251,6 +251,7 @@ def _parse_multi_char(value):
     return {
         "enable": True,
         "mask_render_version": mask_render_version,
+        "mask_area_limit_enabled": bool(payload.get("mask_area_limit_enabled", False)),
         "panels": payload.get("panels") or [],
         "char_num": char_num,
         "char_name_list": clean_names,
@@ -920,18 +921,26 @@ class SoyaFirstSampler_mdsoya:
                 spatial_conditionings.append(conditioning)
                 region_prompts.append(prompt)
 
-            background_parts = (
+            raw_background_parts = (
                 payload["background_trigger_list"]
                 + payload["shared_before"]
                 + payload["shared_after"]
             )
-            if payload["char_num"] > 1 and payload["composition_prompt"] not in background_parts:
-                background_parts.append(payload["composition_prompt"])
-            if (
-                payload["background_prompt"]
-                and payload["background_prompt"] not in background_parts
-            ):
-                background_parts.append(payload["background_prompt"])
+            if payload["char_num"] > 1 and payload["composition_prompt"]:
+                raw_background_parts.append(payload["composition_prompt"])
+            if payload["background_prompt"]:
+                raw_background_parts.append(payload["background_prompt"])
+            background_parts = []
+            seen_bg_parts = set()
+            for part in raw_background_parts:
+                cleaned = part.strip() if isinstance(part, str) else part
+                if not cleaned:
+                    continue
+                key = cleaned.casefold()
+                if key in seen_bg_parts:
+                    continue
+                seen_bg_parts.add(key)
+                background_parts.append(cleaned)
             background_prompt = ", ".join(part for part in background_parts if part)
             if not background_prompt:
                 raise ValueError(
@@ -962,10 +971,38 @@ class SoyaFirstSampler_mdsoya:
             face_tracking = payload["mask_render_version"] >= 5 and not payload["panels"]
             if payload["panels"]:
                 print("[1st sampler] 컷별 인물 마스크 유지 · 얼굴 추적으로 영역 변경 생략")
+            is_low_cfg = float(cfg) <= 2.5
+            is_area_limit = bool(payload.get("mask_area_limit_enabled", False))
+            spatial_kwargs = {"align_snapref_rope": True}
+            if is_low_cfg:
+                spatial_kwargs.update(
+                    self_mask_strength=1.0,
+                    self_mask_hard_frac=0.25,
+                    self_mask_soft_frac=0.35,
+                    bg_repel_scale=2.0,
+                    bg_repel_alpha=0.25,
+                    bg_repel_tau=2.5,
+                )
+            elif is_area_limit:
+                spatial_kwargs.update(
+                    self_mask_strength=1.0,
+                    self_mask_hard_frac=0.20,
+                    self_mask_soft_frac=0.30,
+                )
+            print(
+                "[1st sampler] 마스크 임베딩 격리 설정: "
+                f"cfg={cfg}, low_cfg={is_low_cfg}, area_limit={is_area_limit}, "
+                f"self_mask_strength={spatial_kwargs.get('self_mask_strength', 0.0)}, "
+                f"hard_frac={spatial_kwargs.get('self_mask_hard_frac', 0.0)}, "
+                f"soft_frac={spatial_kwargs.get('self_mask_soft_frac', 0.0)}, "
+                f"bg_repel_alpha={spatial_kwargs.get('bg_repel_alpha', 0.0)}, "
+                f"align_snapref_rope={spatial_kwargs['align_snapref_rope']}"
+            )
             regional_model = apply_spatial_loras(
                 model, loaded, masks, spatial_conditionings, background_conditioning,
                 **({"face_tracking": True} if face_tracking else {}),
                 **({"snapref": snapref} if snapref is not None else {}),
+                **spatial_kwargs,
             )
             if isinstance(_nag_config, dict) and _nag_config.get("enabled"):
                 from .soya_nag import patch_anima_nag

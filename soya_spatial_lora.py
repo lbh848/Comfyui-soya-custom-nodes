@@ -16,13 +16,16 @@ import torch.nn.functional as F
 import comfy.sd
 import comfy.patcher_extension
 import comfy.model_management
+from comfy.ldm.modules.attention import AttentionTensorContainer
 
 from .soya_character_lora import _merged_path_reason
+from .soya_nag import _positive_rows, apply_nag_math
 from .soya_snapref import _adapter_memory, _device_adapter, _masked_reference_attention
 from .anima_regional_conditioning import (
     AnimaConditioningRegionChain,
     AnimaRegionalConditioningPatch,
     _build_flux_cross_attention_bias,
+    _build_flux_self_attention_bias,
     _masked_attn_op,
     _match_context_length,
     _normalize_context,
@@ -89,27 +92,174 @@ def _route_residual(x, output, adapter, role, slot, weights, text_lengths):
     return output + adapter.h(x, output) * gate
 
 
+def _spatial_cross_attn_op(
+    q,
+    k,
+    v,
+    transformer_options=None,
+    attn_bias=None,
+    preferred_attention=None,
+    bg_indices=None,
+    bg_len=0,
+    flags=None,
+    repel_scale=1.0,
+    repel_alpha=0.0,
+    repel_tau=2.5,
+):
+    if isinstance(q, AttentionTensorContainer):
+        q, k, v = q.take(), k.take(), v.take()
+    out = _masked_attn_op(
+        q, k, v,
+        transformer_options=transformer_options,
+        attn_bias=attn_bias,
+        preferred_attention=preferred_attention,
+    )
+    if (
+        bg_indices is None
+        or bg_indices.numel() == 0
+        or bg_len >= k.shape[1]
+        or repel_alpha <= 0.0
+        or repel_scale <= 1.0
+    ):
+        return out
+    pos_rows, _ = _positive_rows(flags, q.shape[0])
+    if not pos_rows:
+        return out
+    row_idx = torch.as_tensor(pos_rows, dtype=torch.long, device=q.device)
+    q_bg = q.index_select(0, row_idx).index_select(1, bg_indices)
+    k_char = k.index_select(0, row_idx)[:, bg_len:]
+    v_char = v.index_select(0, row_idx)[:, bg_len:]
+    out_char = _masked_attn_op(
+        q_bg, k_char, v_char,
+        transformer_options=transformer_options,
+        attn_bias=None,
+        preferred_attention=preferred_attention,
+    )
+    out = out.clone()
+    out_bg = out.index_select(0, row_idx).index_select(1, bg_indices)
+    guided = apply_nag_math(out_bg, out_char, repel_scale, repel_alpha, repel_tau)
+    out[row_idx[:, None], bg_indices[None, :]] = guided
+    return out
+
+
 class _SpatialRuntime:
-    def __init__(self, conditioning, patches, latent_format=None, snapref=None):
+    def __init__(
+        self,
+        conditioning,
+        patches,
+        latent_format=None,
+        snapref=None,
+        *,
+        self_mask_strength=0.0,
+        self_mask_hard_frac=0.0,
+        self_mask_soft_frac=0.0,
+        bg_repel_scale=1.0,
+        bg_repel_alpha=0.0,
+        bg_repel_tau=2.5,
+        align_snapref_rope=False,
+    ):
         self.conditioning = conditioning
         self.patches = patches  # CPU adapters, keyed by native model path
         self.prepared = {}
         self.adapters = {}
         self.layouts = {}
+        self.self_biases = {}
         self.forward_count = 0
         self.latent_format = latent_format
         self.tracker = None
         self.snapref = snapref
         self.skip_text_hooks = False
+        self.self_mask_strength = float(self_mask_strength)
+        self.self_mask_hard_frac = float(self_mask_hard_frac)
+        self.self_mask_soft_frac = float(self_mask_soft_frac)
+        self.bg_repel_scale = float(bg_repel_scale)
+        self.bg_repel_alpha = float(bg_repel_alpha)
+        self.bg_repel_tau = float(bg_repel_tau)
+        self.align_snapref_rope = bool(align_snapref_rope)
+        self.hard_sigma = None
+        self.soft_sigma = None
+        self.region_boxes = {}
+        if self.align_snapref_rope:
+            for index, mask in enumerate(conditioning.region_masks):
+                ys, xs = torch.nonzero(mask[0] > 1e-6, as_tuple=True)
+                if ys.numel() == 0:
+                    continue
+                mh, mw = mask.shape[-2], mask.shape[-1]
+                y0 = float(ys.min().item()) / mh
+                y1 = float(ys.max().item() + 1) / mh
+                x0 = float(xs.min().item()) / mw
+                x1 = float(xs.max().item() + 1) / mw
+                if y0 > 1e-3 or x0 > 1e-3 or y1 < 1.0 - 1e-3 or x1 < 1.0 - 1e-3:
+                    self.region_boxes[index + 1] = (y0, x0, y1, x1)
 
     def clear(self):
         self.prepared.clear()
         self.adapters.clear()
         self.layouts.clear()
+        self.self_biases.clear()
         if self.snapref is not None:
             self.snapref.clear()
         if self.tracker is not None:
             self.tracker.clear_device_cache()
+
+    def set_schedule(self, sigmas):
+        self.hard_sigma = None
+        self.soft_sigma = None
+        if self.self_mask_strength <= 0.0 and self.bg_repel_alpha <= 0.0:
+            return
+        total_steps = len(sigmas) - 1
+        if total_steps < 1 or float(sigmas[0].item()) < 0.85:
+            return
+        hard_steps = int(round(total_steps * self.self_mask_hard_frac)) if self.self_mask_hard_frac > 0.0 else 0
+        soft_steps = int(round(total_steps * self.self_mask_soft_frac)) if self.self_mask_soft_frac > 0.0 else 0
+        if (
+            total_steps >= 4
+            and self.self_mask_soft_frac > self.self_mask_hard_frac
+            and soft_steps == hard_steps
+            and hard_steps < total_steps
+        ):
+            soft_steps = hard_steps + 1
+        soft_steps = max(hard_steps, soft_steps)
+        if hard_steps <= 0:
+            self.hard_sigma = float("inf")
+        elif hard_steps >= total_steps:
+            self.hard_sigma = -float("inf")
+        else:
+            self.hard_sigma = 0.5 * (float(sigmas[hard_steps - 1].item()) + float(sigmas[hard_steps].item()))
+        if soft_steps <= 0:
+            self.soft_sigma = float("inf")
+        elif soft_steps >= total_steps:
+            self.soft_sigma = -float("inf")
+        else:
+            self.soft_sigma = 0.5 * (float(sigmas[soft_steps - 1].item()) + float(sigmas[soft_steps].item()))
+
+    def active_isolation(self, options):
+        if self.hard_sigma is None and self.soft_sigma is None:
+            return 0.0, False
+        sigmas = options.get("sigmas")
+        if sigmas is None or sigmas.numel() == 0:
+            self.self_biases.clear()
+            return 0.0, False
+        sigma = float(sigmas.max().detach().cpu().item())
+        if self.hard_sigma is not None and sigma >= self.hard_sigma:
+            return self.self_mask_strength, True
+        if self.soft_sigma is not None and sigma >= self.soft_sigma:
+            return self.self_mask_strength * 0.5, True
+        self.self_biases.clear()
+        return 0.0, False
+
+    def self_bias(self, weights, shape, dit, device, dtype, strength):
+        if strength <= 0.0:
+            return None
+        if int((weights > 1e-6).any(dim=1).sum().item()) <= 1:
+            return None
+        epoch = self.tracker.epoch if self.tracker is not None else 0
+        key = (tuple(shape), dit.patch_spatial, dit.patch_temporal, device, dtype, epoch, round(float(strength), 4))
+        if key not in self.self_biases:
+            self.self_biases[key] = _build_flux_self_attention_bias(
+                weights > 1e-6, "uncovered_only", strength, device, dtype,
+            )
+        return self.self_biases[key]
 
     def begin(self):
         self.tracker = None
@@ -229,7 +379,17 @@ def _diffusion_wrapper(executor, *args, **kwargs):
         flags = options.get("cond_or_uncond", [0])
         unified, lengths = _unified_context(context, contexts, flags)
         weights, bias = runtime.layout(x.shape[-3:], dit, context.device, context.dtype, lengths)
-        references = runtime.snapref.prepare(dit, x) if runtime.snapref is not None else {}
+        self_strength, early_active = runtime.active_isolation(options)
+        self_bias = runtime.self_bias(weights, x.shape[-3:], dit, context.device, context.dtype, self_strength)
+        bg_indices = (
+            torch.nonzero(weights[0] > 1e-6, as_tuple=False).flatten()
+            if early_active and runtime.bg_repel_alpha > 0.0 and runtime.bg_repel_scale > 1.0 and len(lengths) > 1
+            else None
+        )
+        references = (
+            runtime.snapref.prepare(dit, x, region_boxes=runtime.region_boxes or None)
+            if runtime.snapref is not None else {}
+        )
         style_references = (runtime.snapref.prepare_style(dit, x)
                             if runtime.snapref is not None and runtime.snapref.has_style else None)
         if runtime.snapref is not None:
@@ -273,7 +433,19 @@ def _diffusion_wrapper(executor, *args, **kwargs):
         for index, block in enumerate(dit.blocks):
             attention = block.cross_attn
             attention_ops.append((attention, attention.attn_op))
-            attention.attn_op = partial(_masked_attn_op, attn_bias=bias)
+            if bg_indices is not None and bg_indices.numel() > 0:
+                attention.attn_op = partial(
+                    _spatial_cross_attn_op,
+                    attn_bias=bias,
+                    bg_indices=bg_indices,
+                    bg_len=lengths[0],
+                    flags=flags,
+                    repel_scale=runtime.bg_repel_scale,
+                    repel_alpha=runtime.bg_repel_alpha,
+                    repel_tau=runtime.bg_repel_tau,
+                )
+            else:
+                attention.attn_op = partial(_masked_attn_op, attn_bias=bias)
             block_style_ref = style_references[index] if style_references is not None else None
             if references or block_style_ref is not None:
                 attention = block.self_attn
@@ -286,7 +458,12 @@ def _diffusion_wrapper(executor, *args, **kwargs):
                     style_reference=block_style_ref,
                     style_fidelity=runtime.snapref.style_fidelity,
                     slot_indices=slot_indices,
+                    self_bias=self_bias,
                 )
+            elif self_bias is not None:
+                attention = block.self_attn
+                attention_ops.append((attention, attention.attn_op))
+                attention.attn_op = partial(_masked_attn_op, attn_bias=self_bias)
         args = list(args)
         if len(args) > 2:
             args[2] = unified
@@ -316,9 +493,11 @@ def _sample_wrapper(executor, *args, **kwargs):
     runtime.forward_count = 0
     runtime.begin()
     try:
+        sigmas = args[3] if len(args) > 3 else kwargs.get("sigmas")
+        if sigmas is not None:
+            runtime.set_schedule(sigmas)
         if runtime.tracker is not None:
             from .soya_face_tracking import observation_steps
-            sigmas = args[3] if len(args) > 3 else kwargs["sigmas"]
             checkpoints = observation_steps(len(sigmas) - 1)
             callback = args[5] if len(args) > 5 else kwargs.get("callback")
 
@@ -346,7 +525,23 @@ def _sample_wrapper(executor, *args, **kwargs):
         runtime.clear()
 
 
-def apply_spatial_loras(model, loras, masks, conditionings, background, *, face_tracking=False, snapref=None):
+def apply_spatial_loras(
+    model,
+    loras,
+    masks,
+    conditionings,
+    background,
+    *,
+    face_tracking=False,
+    snapref=None,
+    self_mask_strength=0.0,
+    self_mask_hard_frac=0.25,
+    self_mask_soft_frac=0.35,
+    bg_repel_scale=1.0,
+    bg_repel_alpha=0.0,
+    bg_repel_tau=2.5,
+    align_snapref_rope=False,
+):
     """Return a spatially routed clone; never merge or change incoming weights."""
     try:
         dit = _validate_anima_model(model)
@@ -393,7 +588,19 @@ def apply_spatial_loras(model, loras, masks, conditionings, background, *, face_
         conditioning = AnimaRegionalConditioningPatch(
             regions, "uncovered_only", 1.0, float("inf"), 0.0, 1.0, 0.0, 0.0, 1, 1, background,
         )
-        runtime = _SpatialRuntime(conditioning, patches, model.model.latent_format if face_tracking else None, snapref)
+        runtime = _SpatialRuntime(
+            conditioning,
+            patches,
+            model.model.latent_format if face_tracking else None,
+            snapref,
+            self_mask_strength=self_mask_strength,
+            self_mask_hard_frac=self_mask_hard_frac,
+            self_mask_soft_frac=self_mask_soft_frac,
+            bg_repel_scale=bg_repel_scale,
+            bg_repel_alpha=bg_repel_alpha,
+            bg_repel_tau=bg_repel_tau,
+            align_snapref_rope=align_snapref_rope,
+        )
         patched = model.clone()
         patched.model_options.setdefault("transformer_options", {})[_KEY] = runtime
         for kind, wrapper in (

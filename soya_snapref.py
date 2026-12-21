@@ -437,7 +437,7 @@ def _reference_attention(original, record, index, q, k, v, transformer_options=N
     return original(q, k, v, transformer_options=transformer_options or {}, preferred_attention=preferred_attention)
 
 
-def _encode_reference(adapter, dit, ref, context, target_hw, mode, record):
+def _encode_reference(adapter, dit, ref, context, target_hw, mode, record, region_box=None):
     handles, attention_ops = [], []
     # Mod Guidance belongs to the target CFG batch. Reference encoding uses
     # its own sigma-zero/mode embedding and must not inherit target deltas.
@@ -461,9 +461,22 @@ def _encode_reference(adapter, dit, ref, context, target_hw, mode, record):
             attention.attn_op = partial(_reference_attention, attention.attn_op, record, index)
         x_emb, _, _ = dit.prepare_embedded_sequence(ref, fps=None, padding_mask=None)
         _, _, hp, wp, _ = x_emb.shape
-        h0 = round((target_hw[0] // dit.patch_spatial) / 2 - hp / 2)
-        w0 = round((target_hw[1] // dit.patch_spatial) / 2 - wp / 2)
-        hh, ww = torch.meshgrid(torch.arange(hp, device=ref.device) + h0, torch.arange(wp, device=ref.device) + w0, indexing="ij")
+        target_hp = target_hw[0] // dit.patch_spatial
+        target_wp = target_hw[1] // dit.patch_spatial
+        if region_box is not None:
+            y0, x0, y1, x1 = region_box
+            mh = max(1.0, (y1 - y0) * target_hp)
+            mw = max(1.0, (x1 - x0) * target_wp)
+            cy = 0.5 * (y0 + y1) * target_hp
+            cx = 0.5 * (x0 + x1) * target_wp
+            scale = max(0.35, min(1.0, mh / max(hp, 1), mw / max(wp, 1)))
+            h_coords = cy + (torch.arange(hp, device=ref.device, dtype=torch.float32) - (hp - 1) / 2.0) * scale
+            w_coords = cx + (torch.arange(wp, device=ref.device, dtype=torch.float32) - (wp - 1) / 2.0) * scale
+            hh, ww = torch.meshgrid(h_coords, w_coords, indexing="ij")
+        else:
+            h0 = round(target_hp / 2 - hp / 2)
+            w0 = round(target_wp / 2 - wp / 2)
+            hh, ww = torch.meshgrid(torch.arange(hp, device=ref.device) + h0, torch.arange(wp, device=ref.device) + w0, indexing="ij")
         rope = _rope(dit.pos_embedder, torch.full_like(hh, adapter.ref_t).flatten(), hh.flatten(), ww.flatten())
         t_emb, adaln = dit.t_embedder[1](dit.t_embedder[0](torch.zeros(ref.shape[0], 1, device=ref.device)).to(x_emb.dtype))
         t_emb = dit.t_embedding_norm(t_emb)
@@ -485,12 +498,13 @@ def _encode_reference(adapter, dit, ref, context, target_hw, mode, record):
             setattr(owner, name, value)
 
 
-def _masked_reference_attention(original, references, weights, flags, strength, q, k, v, transformer_options=None, preferred_attention=None, fidelity=1.0, style_reference=None, style_fidelity=1.0, slot_indices=None):
+def _masked_reference_attention(original, references, weights, flags, strength, q, k, v, transformer_options=None, preferred_attention=None, fidelity=1.0, style_reference=None, style_fidelity=1.0, slot_indices=None, self_bias=None):
     """Each query reads only its region's reference K/V, plus optional global style K/V.
 
-    Target self-attention stays global. Blend reference deltas with the same
-    overlap budget as character LoRAs. Fidelity scales negative CFG references;
-    background queries keep their original attention unless style_reference is set.
+    Target self-attention stays global unless self_bias is supplied. Blend
+    reference deltas with the same overlap budget as character LoRAs. Fidelity
+    scales negative CFG references; background queries keep their original
+    attention unless style_reference or self_bias is set.
     """
     import math as _math
 
@@ -499,6 +513,8 @@ def _masked_reference_attention(original, references, weights, flags, strength, 
 
     options = transformer_options or {}
     if not references and style_reference is None:
+        if self_bias is not None:
+            return _masked_attn_op(q, k, v, options, self_bias)
         return original(q, k, v, transformer_options=options, preferred_attention=preferred_attention)
 
     batch = q.shape[0] // len(flags)
@@ -510,6 +526,8 @@ def _masked_reference_attention(original, references, weights, flags, strength, 
         for flag in flags
     ]
     if not any(use_style or use_char for use_style, use_char in chunk_modes):
+        if self_bias is not None:
+            return _masked_attn_op(q, k, v, options, self_bias)
         return original(q, k, v, transformer_options=options, preferred_attention=preferred_attention)
 
     style_k = style_v = style_biases = style_spans = None
@@ -582,7 +600,7 @@ def _masked_reference_attention(original, references, weights, flags, strength, 
 
     seq_len = q.shape[1]
     out_dim = q.shape[2] * q.shape[3]
-    can_fuse = q.is_cuda and q.dtype in (torch.float16, torch.bfloat16) and (style_reference is None or grouped_style is not None)
+    can_fuse = self_bias is None and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16) and (style_reference is None or grouped_style is not None)
     want_fused = can_fuse and any(
         use_char or (use_style and any(base_bias + (_math.log(max(1.0 - style_fidelity, 1e-6)) if flag != 0 else 0.0) != 0.0 for _, _, base_bias in grouped_style))
         for flag, (use_style, use_char) in zip(flags, chunk_modes)
@@ -647,18 +665,24 @@ def _masked_reference_attention(original, references, weights, flags, strength, 
         except RuntimeError:
             pass
 
+    sb = self_bias.to(device=q.device, dtype=q.dtype) if self_bias is not None else None
     all_use_style = all(use_style for use_style, _ in chunk_modes)
     if all_use_style:
         original_out = None
         result = None if len(flags) == 1 else torch.empty((q.shape[0], seq_len, out_dim), device=q.device, dtype=q.dtype)
     else:
-        original_out = original(q, k, v, transformer_options=options, preferred_attention=preferred_attention)
+        original_out = (
+            _masked_attn_op(q, k, v, options, sb)
+            if sb is not None
+            else original(q, k, v, transformer_options=options, preferred_attention=preferred_attention)
+        )
         result = original_out.clone()
 
     for chunk, (flag, (use_style, use_char)) in enumerate(zip(flags, chunk_modes)):
         sl = slice(chunk * batch, (chunk + 1) * batch)
         if not use_style and not use_char:
             continue
+        sb_chunk = (sb[sl] if sb.shape[0] > 1 else sb) if sb is not None else None
         if use_style:
             style_extra = _math.log(max(1.0 - style_fidelity, 1e-6)) if flag != 0 else 0.0
             chunk_style_bias = style_biases + style_extra
@@ -670,7 +694,12 @@ def _masked_reference_attention(original, references, weights, flags, strength, 
             sv = style_v.expand(batch, -1, -1, -1)
             style_keys = torch.cat((sk, k[sl]), dim=1)
             style_values = torch.cat((sv, v[sl]), dim=1)
-            if all_style_zero:
+            if sb_chunk is not None:
+                style_bias = torch.empty((sb_chunk.shape[0], 1, seq_len, style_keys.shape[1]), device=q.device, dtype=q.dtype)
+                style_bias[..., :style_k.shape[1]] = chunk_style_bias
+                style_bias[..., style_k.shape[1]:] = sb_chunk
+                base_out = _masked_attn_op(q[sl], style_keys, style_values, options, style_bias)
+            elif all_style_zero:
                 base_out = original(q[sl], style_keys, style_values, transformer_options=options, preferred_attention=preferred_attention)
             else:
                 style_bias = torch.zeros(1, 1, 1, style_keys.shape[1], device=q.device, dtype=q.dtype)
@@ -703,7 +732,16 @@ def _masked_reference_attention(original, references, weights, flags, strength, 
                 sv = style_v.expand(batch, -1, -1, -1)
                 keys = torch.cat((sk, rk, k[sl]), dim=1)
                 values = torch.cat((sv, rv, v[sl]), dim=1)
-                if all_style_zero and reference_bias == 0.0:
+                if sb_chunk is not None:
+                    q_sb = sb_chunk if is_full else sb_chunk.index_select(2, indices)
+                    bias = torch.empty((q_sb.shape[0], 1, q_sb.shape[2], keys.shape[1]), device=q.device, dtype=q.dtype)
+                    style_len = style_k.shape[1]
+                    ref_len = ref_k.shape[1]
+                    bias[..., :style_len] = chunk_style_bias
+                    bias[..., style_len:style_len + ref_len] = reference_bias
+                    bias[..., style_len + ref_len:] = q_sb
+                    attended = _masked_attn_op(query, keys, values, options, bias)
+                elif all_style_zero and reference_bias == 0.0:
                     attended = original(query, keys, values, transformer_options=options, preferred_attention=preferred_attention)
                 else:
                     bias = torch.zeros(1, 1, 1, keys.shape[1], device=q.device, dtype=q.dtype)
@@ -715,7 +753,14 @@ def _masked_reference_attention(original, references, weights, flags, strength, 
             else:
                 keys = torch.cat((rk, k[sl]), dim=1)
                 values = torch.cat((rv, v[sl]), dim=1)
-                if reference_bias == 0.0:
+                if sb_chunk is not None:
+                    q_sb = sb_chunk if is_full else sb_chunk.index_select(2, indices)
+                    bias = torch.empty((q_sb.shape[0], 1, q_sb.shape[2], keys.shape[1]), device=q.device, dtype=q.dtype)
+                    ref_len = ref_k.shape[1]
+                    bias[..., :ref_len] = reference_bias
+                    bias[..., ref_len:] = q_sb
+                    attended = _masked_attn_op(query, keys, values, options, bias)
+                elif reference_bias == 0.0:
                     attended = original(query, keys, values, transformer_options=options, preferred_attention=preferred_attention)
                 else:
                     bias = torch.zeros(1, 1, 1, keys.shape[1], device=q.device, dtype=q.dtype)
@@ -929,10 +974,14 @@ class SnapRef:
             None if weights is None else weights.unsqueeze(0).unsqueeze(-1).to(x.device, x.dtype),
         )
 
-    def prepare(self, dit, x):
+    def prepare(self, dit, x, region_boxes=None):
         if not self.refs:
             return {}
-        key = (id(dit), tuple(x.shape[-2:]), x.device, x.dtype)
+        box_key = tuple(sorted(
+            (slot, tuple(round(float(v), 4) for v in box))
+            for slot, box in (region_boxes or {}).items()
+        ))
+        key = (id(dit), tuple(x.shape[-2:]), x.device, x.dtype, box_key)
         if key not in self.adapter.cache:
             self.adapter.cache.clear()
             context = self._prepare_context(dit, x)
@@ -941,9 +990,13 @@ class SnapRef:
                 token_counts = self.token_counts(dit)
                 for slot, refs in self.refs.items():
                     offset = 0
+                    region_box = (region_boxes or {}).get(slot)
                     for ref, count in zip(refs, token_counts[slot]):
                         record = [tuple(value[:, offset:offset + count] for value in block) for block in records[slot]]
-                        _encode_reference(self.adapter, dit, ref.to(x.device, x.dtype), context, x.shape[-2:], self.mode, record)
+                        _encode_reference(
+                            self.adapter, dit, ref.to(x.device, x.dtype), context, x.shape[-2:], self.mode, record,
+                            region_box=region_box,
+                        )
                         offset += count
                 self.adapter.cache[key] = records
             except Exception as exc:
@@ -951,7 +1004,7 @@ class SnapRef:
                 print(f"[SnapRef] Reference encoding failed: regions={list(self.refs)}, error={exc}")
                 traceback.print_exc()
                 raise
-            print(f"[SnapRef] Cached reference K/V: regions={list(self.refs)}, blocks={len(dit.blocks)}, mode={self.mode}")
+            print(f"[SnapRef] Cached reference K/V: regions={list(self.refs)}, blocks={len(dit.blocks)}, mode={self.mode}, region_boxes={dict(box_key)}")
         return self.adapter.cache[key]
 
     def prepare_style(self, dit, x):
