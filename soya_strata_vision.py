@@ -87,6 +87,7 @@ class SoyaStrataVision_mdsoya:
             },
             "optional": {
                 "reasoning_effort": (["off", "low", "high", "xhigh"], {"default": "off"}),
+                "vision_device": (["auto", "gpu", "cpu"], {"default": "auto"}),
                 "thinking_mode": (["off", "on"], {"default": "off"}),
                 "reasoning_budget": (["1024", "2048", "4096"], {"default": "2048"}),
                 "preload_only": ("BOOLEAN", {"default": False}),
@@ -117,6 +118,7 @@ class SoyaStrataVision_mdsoya:
         dynprompt=None,
         extra_pnginfo=None,
         reasoning_effort=None,
+        vision_device="auto",
         thinking_mode="off",
         reasoning_budget="2048",
         preload_only=False,
@@ -146,6 +148,7 @@ class SoyaStrataVision_mdsoya:
             mmproj_filename=str(mmproj_filename or DEFAULT_MMPROJ_FILENAME),
             context_size=int(context_size),
             gpu_device=int(gpu_device),
+            vision_device=str(vision_device or "auto"),
         )
         if preload_only:
             return {"ui": {"text": ["공방-로컬 LLM 로드 완료"]}, "result": ("공방-로컬 LLM 로드 완료",)}

@@ -44,6 +44,14 @@ class StrataLaunchKey:
     mmproj_filename: str
     context_size: int
     gpu_device: int
+    vision_device: str = "auto"
+
+
+def _normalize_vision_device(value: str | None) -> str:
+    mode = str(value or "auto").strip().lower()
+    if mode not in ("auto", "gpu", "cpu"):
+        raise ValueError("Qwen4 vision device must be auto, gpu, or cpu")
+    return mode
 
 
 def _estimate_qwen_image_tokens(encoded_b64: str) -> int:
@@ -685,7 +693,8 @@ class StrataRuntimeManager:
         context_size: int,
         port: int,
         gpu_device: int,
-    ) -> Path:
+        vision_device: str = "auto",
+    ) -> tuple[Path, bool]:
         """Build the Strata serve.server JSON config using Strata's own fit/WDDM rules."""
         py_exe = control_dir / "python" / ("python.exe" if os.name == "nt" else "python3")
         gpu_name, vram_gib = _detect_gpu_info(gpu_device)
@@ -710,6 +719,7 @@ class StrataRuntimeManager:
             "vram_gib": float(vram_gib),
             "ram_gib": float(ram_gib),
             "vision_threads": _vision_threads(),
+            "vision_device": _normalize_vision_device(vision_device),
             "log_path": str(log_path),
             "cfg_path": str(cfg_path),
         }
@@ -754,11 +764,15 @@ class StrataRuntimeManager:
             "    cfg['qwen4_mtp_mode'] = 'on'",
             "    cfg['qwen4_mtp_spec'] = qwen4_fit.mtp_spec_k(p['gpu_name'])",
             "if vision_enabled:",
+            "    vmode = str(p.get('vision_device') or 'auto').lower()",
+            "    use_gpu_vision = True if vmode == 'gpu' else (False if vmode == 'cpu' else float(p['vram_gib']) >= 24.0)",
             "    cfg['vision'] = {",
             "        'exe': str(vexe), 'mmproj': str(mmproj), 'model': p['trunk'],",
-            "        'gpu': float(p['vram_gib']) >= 24.0, 'max_tokens': 2048,",
+            "        'gpu': use_gpu_vision, 'max_tokens': 2048,",
             "        'threads': int(p['vision_threads']),",
             "    }",
+            "    if use_gpu_vision:",
+            "        cfg['vision']['elastic'] = False",
             "Path(p['cfg_path']).parent.mkdir(parents=True, exist_ok=True)",
             "Path(p['cfg_path']).write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding='utf-8')",
         ))
@@ -898,9 +912,11 @@ class StrataRuntimeManager:
         mmproj_filename: str,
         context_size: int,
         gpu_device: int,
+        vision_device: str = "auto",
         load_timeout: float = 420.0,
     ) -> tuple[str, str, int]:
         """Ensure ComfyUI/other LLMs are released, Strata is running, and Qwen4 is loaded."""
+        normalized_vision_device = _normalize_vision_device(vision_device)
         self._ensure_handoff_registered()
         runtime_root = _resolve_under_comfy(runtime_dir)
         control_dir = runtime_root / "control"
@@ -936,6 +952,7 @@ class StrataRuntimeManager:
             mmproj_filename=mmproj_filename,
             context_size=int(context_size),
             gpu_device=int(gpu_device),
+            vision_device=normalized_vision_device,
         )
         with self._lock:
             warm_url = self._base_url if (self._is_alive() and self._launch_key == key) else None
@@ -981,6 +998,7 @@ class StrataRuntimeManager:
                 context_size=int(context_size),
                 port=int(port),
                 gpu_device=int(gpu_device),
+                vision_device=normalized_vision_device,
             )
             self._start_server_locked(
                 key=key,
