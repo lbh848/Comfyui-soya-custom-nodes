@@ -39,6 +39,7 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
+from safetensors import safe_open
 
 F = torch.nn.functional
 
@@ -497,75 +498,91 @@ def check_meta(meta: dict, name: str = "the file") -> None:
             raise AdapterError(f"{name}: the description has no '{key}'")
 
 
+def adapter_key(path: str) -> tuple:
+    stat = os.stat(path)
+    return os.path.realpath(path), stat.st_mtime_ns, stat.st_size
+
+
+def _first_ranks(name: str, t: torch.Tensor, rank: int) -> torch.Tensor:
+    return t[:rank] if name.endswith(".A") else t[:, :rank]
+
+
 class Adapter:
     def __init__(self, path: str):
-        from safetensors import safe_open
-
         self.path, self.name = path, os.path.basename(path)
+        self.key = adapter_key(path)
+        self.token = hashlib.sha1("|".join(map(str, self.key)).encode()).hexdigest()
         self.meta = read_meta(path)
         check_meta(self.meta, self.name)
-        self.read, self.draw, self.lam, self.role = {}, {}, None, None
-        self.stored = set()
         m = self.meta
         self.layers, self.heads, self.dim = int(m["layers"]), int(m["heads"]), int(m["dim"])
         self.scale = float(m["alpha"]) / float(m["rank"])
         self.branch = "char"
         self.style = None
-        character_lam = None
+        self._device = None
         with safe_open(path, framework="pt") as f:
             keys = set(f.keys())
             # v4 concatenates character and style factors (character first) and reads as style unless split.
-            character = "character_rank" in m or "character.lam" in keys
-            rank = int(m.get("character_rank", 0))
-            if character and ("character.lam" not in keys or not 0 < rank < int(m["rank"]) or self.scale != 1.0):
+            self.has_style = "character_rank" in m or "character.lam" in keys
+            self.character_rank = int(m.get("character_rank", 0))
+            if self.has_style and (
+                "character.lam" not in keys or not 0 < self.character_rank < int(m["rank"]) or self.scale != 1.0
+            ):
                 raise AdapterError(f"{self.name}: invalid embedded character weights")
-            for k in sorted(keys):
-                if k.startswith("multi.") or (k.endswith(SCALE_SUFFIX) and k[:-len(SCALE_SUFFIX)] in keys):
-                    continue
-                t = f.get_tensor(k)
-                if k.startswith(("read.", "draw.")):
-                    self.stored.add(str(t.dtype).replace("torch.", ""))
-                    if k + SCALE_SUFFIX in keys:
-                        t = (t.float() * f.get_tensor(k + SCALE_SUFFIX).float()).to(torch.bfloat16)
-                    elif t.dtype == torch.float8_e4m3fn:
-                        raise AdapterError(f"{self.name}: missing FP8 row scale for {k}")
-                if k.startswith("read."):
-                    self.read[k[5:]] = t
-                elif k.startswith("draw."):
-                    self.draw[k[5:]] = t
-                elif k == "lam":
-                    self.lam = t.float()
-                elif k == "role":
-                    # Copied like the v4 slices, so a v4 adapter keeps no view of the mapped file.
-                    self.role = t.float().clone()
-                elif k == "character.lam":
-                    character_lam = t.float().clone()
-        style_state = None
-        if character:
-            if self.lam is None or character_lam.shape != self.lam.shape:
-                raise AdapterError(f"{self.name}: character.lam does not match lam")
-            style_state = (self.read, self.draw, self.lam, self.role)
-            self.read = {
-                key: (t[:rank] if key.endswith(".A") else t[:, :rank]).clone() for key, t in self.read.items()
-            }
-            self.draw = {
-                key: (t[:rank] if key.endswith(".A") else t[:, :rank]).clone() for key, t in self.draw.items()
-            }
-            self.lam = character_lam
+            self._read_tensors(f, self.character_rank if self.has_style else None)
+            if self.has_style:
+                character_lam = f.get_tensor("character.lam").float().clone()
+                if self.lam is None or character_lam.shape != self.lam.shape:
+                    raise AdapterError(f"{self.name}: character.lam does not match lam")
+                self.lam = character_lam
         self._check_tensors()
-        stat = os.stat(path)
-        self.token = hashlib.sha1(f"{os.path.realpath(path)}|{stat.st_mtime_ns}|{stat.st_size}".encode()).hexdigest()
-        self._device = None
-        if style_state is not None:
-            style_read, style_draw, style_lam, style_role = style_state
+
+    def _read_tensors(self, f, rank: Optional[int]) -> None:
+        """Read the top-level tensors; with a rank, keep copies of the first ranks instead of views of the mapped file."""
+        self.read, self.draw, self.lam, self.role = {}, {}, None, None
+        self.stored = set()
+        keys = set(f.keys())
+        for k in sorted(keys):
+            if k == "lam":
+                self.lam = f.get_tensor(k).float().clone()
+            elif k == "role":
+                self.role = f.get_tensor(k).float().clone()
+            if not k.startswith(("read.", "draw.")) or (k.endswith(SCALE_SUFFIX) and k[:-len(SCALE_SUFFIX)] in keys):
+                continue
+            t = f.get_tensor(k)
+            self.stored.add(str(t.dtype).replace("torch.", ""))
+            if k + SCALE_SUFFIX in keys:
+                t = (t.float() * f.get_tensor(k + SCALE_SUFFIX).float()).to(torch.bfloat16)
+            elif t.dtype == torch.float8_e4m3fn:
+                raise AdapterError(f"{self.name}: missing FP8 row scale for {k}")
+            if rank is not None:
+                t = _first_ranks(k, t, rank).clone()
+            (self.read if k.startswith("read.") else self.draw)[k[5:]] = t
+
+    def load_style(self) -> "Adapter":
+        """The v4 style reader, read from the file on first use. The character matrices then become views into it."""
+        with _adapter_lock:
+            if self.style is not None:
+                return self.style
+            if not self.has_style:
+                raise AdapterError(f"{self.name} has no SnapRef Moss v4 style reader")
             style = copy(self)
-            style.read, style.draw, style.lam = style_read, style_draw, style_lam
-            style.role = None if style_role is None else style_role.clone()
-            style.branch = "style"
-            style.style = None
-            style._device = None
+            style.branch, style.has_style, style._device = "style", False, None
+            try:
+                unchanged = adapter_key(self.path) == self.key
+                if unchanged:
+                    with safe_open(self.path, framework="pt") as f:
+                        style._read_tensors(f, int(self.meta["rank"]))
+                    unchanged = adapter_key(self.path) == self.key
+            except OSError as exc:
+                raise AdapterError(f"{self.name}: the file can no longer be read for its style reader ({exc})") from exc
+            if not unchanged:
+                raise AdapterError(f"{self.name}: the file changed after it was loaded; run the workflow again")
             style._check_tensors()
+            self.read = {k: _first_ranks(k, t, self.character_rank) for k, t in style.read.items()}
+            self.draw = {k: _first_ranks(k, t, self.character_rank) for k, t in style.draw.items()}
             self.style = style
+            return style
 
     def _check_tensors(self) -> None:
         if self.lam is None or tuple(self.lam.shape) != (self.layers, self.heads):
@@ -613,8 +630,7 @@ class Adapter:
 
 
 def load_adapter(path: str) -> Adapter:
-    stat = os.stat(path)
-    key = (os.path.realpath(path), stat.st_mtime_ns, stat.st_size)
+    key = adapter_key(path)
     with _adapter_lock:
         ad = _loaded_adapters.get(key)
         if ad is not None:
@@ -1267,7 +1283,7 @@ class Reader:
         style_reader: Optional["Reader"] = None,
     ):
         self.adapter_path = adapter.path
-        self._adapter_branch = getattr(adapter, "branch", "char")
+        self._adapter_branch = adapter.branch
         self.style_reader = style_reader
         self.slots: List[CharacterSlot] = [slot for slot in slots if slot.refs]
         self.strength = float(strength)
@@ -1291,11 +1307,7 @@ class Reader:
     @property
     def adapter(self) -> Adapter:
         loaded = load_adapter(self.adapter_path)
-        if self._adapter_branch == "style":
-            if loaded.style is None:
-                raise RuntimeError(f"SnapRef Moss: {loaded.name} has no v4 style reader")
-            return loaded.style
-        return loaded
+        return loaded.load_style() if self._adapter_branch == "style" else loaded
 
     @property
     def char_active(self) -> bool:
@@ -1364,26 +1376,28 @@ class Reader:
     def caches_for(self, dm, x, transformer_options=None) -> _CacheSet:
         style_reader = self.style_reader if (self.style_reader is not None and self.style_reader.active) else None
         char_active = self.char_active
+        adapter = self.adapter
         if style_reader is not None:
+            style_adapter = adapter.load_style()
             key = (
-                "dual", self.adapter.token, self.digest, style_reader.adapter.token, style_reader.digest,
+                "dual", adapter.token, self.digest, style_adapter.token, style_reader.digest,
                 model_token(dm), self._weights_uuid(), str(x.device), x.dtype,
             )
         else:
-            key = (self.adapter.token, self.digest, model_token(dm), self._weights_uuid(), str(x.device), x.dtype)
+            key = (adapter.token, self.digest, model_token(dm), self._weights_uuid(), str(x.device), x.dtype)
         entry = STORE.get(key)
         if entry is None:
             STORE.clear()
-            release_all_adapters(except_token=self.adapter.token)
+            release_all_adapters(except_token=adapter.token)
             t0 = time.perf_counter()
             char_caches = (
-                self._encode_slots(dm, x.device, x.dtype, transformer_options, self.adapter, self.slots)
+                self._encode_slots(dm, x.device, x.dtype, transformer_options, adapter, self.slots)
                 if char_active else []
             )
             style_caches = None
             if style_reader is not None:
                 style_caches = style_reader._encode_slots(
-                    dm, x.device, x.dtype, transformer_options, style_reader.adapter, style_reader.slots,
+                    dm, x.device, x.dtype, transformer_options, style_adapter, style_reader.slots,
                 )
             entry = _CacheSet(char_caches, style_caches)
             STORE.put(key, entry)
@@ -1403,7 +1417,7 @@ class Reader:
                 slot_count += len(style_caches)
             log.info(
                 "[MOSS:SNAPREF] %s: %d slot(s) encoded in %.2fs [%s], K/V %.0f MB",
-                self.adapter.name, slot_count, time.perf_counter() - t0, key_summary, total_mb,
+                adapter.name, slot_count, time.perf_counter() - t0, key_summary, total_mb,
             )
         return entry
 
@@ -1482,12 +1496,13 @@ class Reader:
                 cache.rotate_to(f_shift)
         biases = []
         draw = None
+        adapter = self.adapter
         h, w = int(x.shape[-2]), int(x.shape[-1])
         union_idx = None
         slot_plans = None
         if char_ok:
             biases = [self._slot_bias(slot, cache) for slot, cache in zip(self.slots, caches)]
-            _read, draw, _role = self.adapter.on(x.device, x.dtype)
+            _read, draw, _role = adapter.on(x.device, x.dtype)
             if self.regional:
                 if self.attention_routed and router is not None:
                     active_indices = [idx for idx, cache in enumerate(caches) if cache.total > 0]
@@ -1522,11 +1537,11 @@ class Reader:
             run = _Run(ops, [], None, None, [], h * w, self.uncond_scale)
         if style_ok:
             style_cache = style_caches[0]
-            _style_read, style_draw, _style_role = style_reader.adapter.on(x.device, x.dtype)
+            _style_read, style_draw, _style_role = adapter.load_style().on(x.device, x.dtype)
             style_bias = style_reader._slot_bias(style_reader.slots[0], style_cache)
             run.style = _Run(
                 ops, [style_cache], style_draw, style_reader._lam_on(x.device), [style_bias],
-                h * w, self.uncond_scale,
+                h * w, style_reader.uncond_scale,
             )
         to = dict(transformer_options)
         to[RUN_KEY] = run
@@ -1896,7 +1911,7 @@ class SoyaMossSnapRefV2_mdsoya:
         dm = model.get_model_object("diffusion_model")
         check_model(dm, model_token(dm))
         check_adapter_fits(ad, dm)
-        if reference_mode == "cs" and getattr(ad, "style", None) is None:
+        if reference_mode == "cs" and not ad.has_style:
             log.warning("[MOSS:SNAPREF] %s has no SnapRef Moss v4 style reader; falling back to char mode", ad.name)
             reference_mode = "char"
         if reference_mode == "cs":
@@ -1988,7 +2003,7 @@ class SoyaMossSnapRefV2_mdsoya:
         style_reader = None
         if prepare_style and style_refs:
             style_reader = Reader(
-                ad.style,
+                ad.load_style(),
                 [CharacterSlot("style", style_refs)],
                 strength=style_strength,
                 uncond_scale=1.0 - fidelity,
