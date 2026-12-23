@@ -15,8 +15,8 @@ Supports:
   background/unreferenced-character tokens.
 - F32, BF16 and FP8 SnapRef Moss adapter safetensors, on both BF16 and INT8
   (ConvRot) MOSS-Image models, including Hiresfix reuse.
-- SnapRef Moss v4 through its embedded character reader only; the style and
-  multi-character branches are not loaded.
+- SnapRef Moss v4 through its embedded character reader and, in cs reference
+  mode, its top-level style reader; the multi-character branch is not loaded.
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ import types
 import uuid
 import weakref
 from collections import OrderedDict, namedtuple
+from copy import copy
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
@@ -508,6 +509,8 @@ class Adapter:
         m = self.meta
         self.layers, self.heads, self.dim = int(m["layers"]), int(m["heads"]), int(m["dim"])
         self.scale = float(m["alpha"]) / float(m["rank"])
+        self.branch = "char"
+        self.style = None
         character_lam = None
         with safe_open(path, framework="pt") as f:
             keys = set(f.keys())
@@ -526,8 +529,6 @@ class Adapter:
                         t = (t.float() * f.get_tensor(k + SCALE_SUFFIX).float()).to(torch.bfloat16)
                     elif t.dtype == torch.float8_e4m3fn:
                         raise AdapterError(f"{self.name}: missing FP8 row scale for {k}")
-                    if character:
-                        t = (t[:rank] if k.endswith(".A") else t[:, :rank]).clone()
                 if k.startswith("read."):
                     self.read[k[5:]] = t
                 elif k.startswith("draw."):
@@ -539,14 +540,32 @@ class Adapter:
                     self.role = t.float().clone()
                 elif k == "character.lam":
                     character_lam = t.float().clone()
+        style_state = None
         if character:
             if self.lam is None or character_lam.shape != self.lam.shape:
                 raise AdapterError(f"{self.name}: character.lam does not match lam")
+            style_state = (self.read, self.draw, self.lam, self.role)
+            self.read = {
+                key: (t[:rank] if key.endswith(".A") else t[:, :rank]).clone() for key, t in self.read.items()
+            }
+            self.draw = {
+                key: (t[:rank] if key.endswith(".A") else t[:, :rank]).clone() for key, t in self.draw.items()
+            }
             self.lam = character_lam
         self._check_tensors()
         stat = os.stat(path)
         self.token = hashlib.sha1(f"{os.path.realpath(path)}|{stat.st_mtime_ns}|{stat.st_size}".encode()).hexdigest()
         self._device = None
+        if style_state is not None:
+            style_read, style_draw, style_lam, style_role = style_state
+            style = copy(self)
+            style.read, style.draw, style.lam = style_read, style_draw, style_lam
+            style.role = None if style_role is None else style_role.clone()
+            style.branch = "style"
+            style.style = None
+            style._device = None
+            style._check_tensors()
+            self.style = style
 
     def _check_tensors(self) -> None:
         if self.lam is None or tuple(self.lam.shape) != (self.layers, self.heads):
@@ -589,6 +608,8 @@ class Adapter:
 
     def release(self) -> None:
         self._device = None
+        if self.style is not None:
+            self.style.release()
 
 
 def load_adapter(path: str) -> Adapter:
@@ -883,18 +904,26 @@ class RefCache:
         return n
 
 
+class _CacheSet:
+    __slots__ = ("char", "style")
+
+    def __init__(self, char: Optional[List[RefCache]] = None, style: Optional[List[RefCache]] = None):
+        self.char = char or []
+        self.style = style
+
+
 class Store:
     """Process-wide single-entry cache for reference K/V sets across slots."""
 
     def __init__(self):
         self.key = None
-        self.caches: Optional[List[RefCache]] = None
+        self.caches: Optional[_CacheSet] = None
         self.encodes = 0
 
-    def get(self, key) -> Optional[List[RefCache]]:
+    def get(self, key) -> Optional[_CacheSet]:
         return self.caches if self.key == key else None
 
-    def put(self, key, caches: List[RefCache]) -> None:
+    def put(self, key, caches: _CacheSet) -> None:
         self.key, self.caches = key, caches
 
     def clear(self) -> None:
@@ -1058,26 +1087,48 @@ def _read_forward(block, run, rows, x, mod, pe, to, mask):
     H = block.num_heads
     HW = run.hw
     img = slice(0, HW)
-    draw = run.draw.layer(i)
+    has_char = bool(run.caches)
+    draw = run.draw.layer(i) if has_char else None
+    style = run.style
+    style_draw = style.draw.layer(i) if style is not None else None
 
     y = ops.modulate(x, block.norm1, mod, 0)
     q, k, v = _project_qkv(block, y)
 
     if run.union_idx is None:
-        # Global single-character path (identical to official SnapRef Moss).
-        q_t = add_delta(C.take(q)[:, :HW].clone(), C.take(y)[:, :HW], draw.get("q"))
+        # Global path (identical to official SnapRef Moss).
+        q_t = None
+        if has_char:
+            q_t = add_delta(C.take(q)[:, :HW].clone(), C.take(y)[:, :HW], draw.get("q"))
+        style_q = None
+        if style is not None:
+            style_q = add_delta(C.take(q)[:, :HW].clone(), C.take(y)[:, :HW], style_draw.get("q"))
         del y
         out = ops.attention(block, q, k, v, pe, to, mask=mask)
         del q, k, v
-        k_r, v_r = run.caches[0].keys_values(i)
-        q_th = ops.norm_rope_q(block, q_t, pe[:, :HW]).transpose(1, 2)
-        r = read_additive(q_th, _ref_heads(k_r, H, C.n), _ref_heads(v_r, H, C.n), run.lam[i], bias=run.biases[0])
-        if row_scale is not None:
-            r = r * row_scale.to(device=r.device, dtype=r.dtype).reshape(-1, 1, 1, 1)
-        r = heads_merge(r)
-        o = block.proj["o"](_add_rows(out, r, C, img))
-        o = add_delta(o, r, draw.get("o"), rows=C.rows_arg, tokens=img, x_selected=True)
-        del out, r
+        r = sr = None
+        if has_char:
+            k_r, v_r = run.caches[0].keys_values(i)
+            q_th = ops.norm_rope_q(block, q_t, pe[:, :HW]).transpose(1, 2)
+            r = read_additive(q_th, _ref_heads(k_r, H, C.n), _ref_heads(v_r, H, C.n), run.lam[i], bias=run.biases[0])
+            if row_scale is not None:
+                r = r * row_scale.to(device=r.device, dtype=r.dtype).reshape(-1, 1, 1, 1)
+            r = heads_merge(r)
+            out = _add_rows(out, r, C, img)
+        if style is not None:
+            sk, sv = style.caches[0].keys_values(i)
+            sq = ops.norm_rope_q(block, style_q, pe[:, :HW]).transpose(1, 2)
+            sr = read_additive(sq, _ref_heads(sk, H, C.n), _ref_heads(sv, H, C.n), style.lam[i], bias=style.biases[0])
+            if row_scale is not None:
+                sr = sr * row_scale.to(device=sr.device, dtype=sr.dtype).reshape(-1, 1, 1, 1)
+            sr = heads_merge(sr)
+            out = _add_rows(out, sr, C, img)
+        o = block.proj["o"](out)
+        if has_char:
+            o = add_delta(o, r, draw.get("o"), rows=C.rows_arg, tokens=img, x_selected=True)
+        if style is not None:
+            o = add_delta(o, sr, style_draw.get("o"), rows=C.rows_arg, tokens=img, x_selected=True)
+        del out, r, sr
     else:
         # Multi-character regional BBox path: each character's reference attends
         # only to image tokens inside its bounding box(es); background stays base.
@@ -1085,6 +1136,9 @@ def _read_forward(block, run, rows, x, mod, pe, to, mask):
         q_sel = C.take(q)[:, :HW].index_select(1, uidx).clone()
         y_sel = C.take(y)[:, :HW].index_select(1, uidx)
         q_t = add_delta(q_sel, y_sel, draw.get("q"), x_selected=True)
+        style_q = None
+        if style is not None:
+            style_q = add_delta(C.take(q)[:, :HW].clone(), C.take(y)[:, :HW], style_draw.get("q"))
         del y, y_sel
         out = ops.attention(block, q, k, v, pe, to, mask=mask)
         del q, k, v
@@ -1099,13 +1153,25 @@ def _read_forward(block, run, rows, x, mod, pe, to, mask):
                 r_s = r_s * row_scale.to(device=r_s.device, dtype=r_s.dtype).reshape(-1, 1, 1, 1)
             r_s = heads_merge(r_s)
             r_u.index_add_(1, local_idx, (r_s * gate[None, :, None]).to(r_u.dtype))
-        o = block.proj["o"](_add_rows_indexed(out, r_u, C, uidx))
+        out = _add_rows_indexed(out, r_u, C, uidx)
+        sr = None
+        if style is not None:
+            sk, sv = style.caches[0].keys_values(i)
+            sq = ops.norm_rope_q(block, style_q, pe[:, :HW]).transpose(1, 2)
+            sr = read_additive(sq, _ref_heads(sk, H, C.n), _ref_heads(sv, H, C.n), style.lam[i], bias=style.biases[0])
+            if row_scale is not None:
+                sr = sr * row_scale.to(device=sr.device, dtype=sr.dtype).reshape(-1, 1, 1, 1)
+            sr = heads_merge(sr)
+            out = _add_rows(out, sr, C, img)
+        o = block.proj["o"](out)
         lora_o = draw.get("o")
         if lora_o is not None:
             delta_o = lora_o(r_u)
             if delta_o.numel():
                 _add_rows_indexed(o, delta_o, C, uidx)
-        del out, r_u
+        if style is not None:
+            o = add_delta(o, sr, style_draw.get("o"), rows=C.rows_arg, tokens=img, x_selected=True)
+        del out, r_u, sr
 
     x = ops.residual(x, o, mod, 2)
     del o
@@ -1126,7 +1192,7 @@ class _Encode:
 
 
 class _Run:
-    __slots__ = ("ops", "caches", "draw", "lam", "biases", "hw", "uncond_scale", "union_idx", "slot_plans", "_rows")
+    __slots__ = ("ops", "caches", "draw", "lam", "biases", "hw", "uncond_scale", "union_idx", "slot_plans", "_rows", "style")
 
     def __init__(self, ops, caches, draw, lam, biases, hw, uncond_scale, union_idx=None, slot_plans=None):
         self.ops = ops
@@ -1138,6 +1204,7 @@ class _Run:
         self.uncond_scale = uncond_scale
         self.union_idx = union_idx
         self.slot_plans = slot_plans
+        self.style = None
         self._rows = {}
 
     def rows(self, B: int, to):
@@ -1197,8 +1264,11 @@ class Reader:
         attention_routed: bool = False,
         ops=None,
         base_model=None,
+        style_reader: Optional["Reader"] = None,
     ):
         self.adapter_path = adapter.path
+        self._adapter_branch = getattr(adapter, "branch", "char")
+        self.style_reader = style_reader
         self.slots: List[CharacterSlot] = [slot for slot in slots if slot.refs]
         self.strength = float(strength)
         self.uncond_scale = min(1.0, max(0.0, float(uncond_scale)))
@@ -1207,7 +1277,10 @@ class Reader:
         self.ops = ops
         self._base = None if base_model is None else weakref.ref(base_model)
         h = hashlib.sha1()
-        h.update(b"regional" if self.regional else b"global")
+        if self._adapter_branch == "style":
+            h.update(b"style")
+        else:
+            h.update(b"regional" if self.regional else b"global")
         for idx, slot in enumerate(self.slots):
             h.update(f"|slot:{idx}:{len(slot.refs)}|".encode())
             for r in slot.refs:
@@ -1217,11 +1290,20 @@ class Reader:
 
     @property
     def adapter(self) -> Adapter:
-        return load_adapter(self.adapter_path)
+        loaded = load_adapter(self.adapter_path)
+        if self._adapter_branch == "style":
+            if loaded.style is None:
+                raise RuntimeError(f"SnapRef Moss: {loaded.name} has no v4 style reader")
+            return loaded.style
+        return loaded
+
+    @property
+    def char_active(self) -> bool:
+        return bool(self.slots) and self.strength != 0.0
 
     @property
     def active(self) -> bool:
-        return bool(self.slots) and self.strength != 0.0
+        return self.char_active or (self.style_reader is not None and self.style_reader.active)
 
     def _get_ops(self):
         if self.ops is None:
@@ -1250,7 +1332,10 @@ class Reader:
         ])
 
     def encode(self, dm, device, dtype, transformer_options=None) -> List[RefCache]:
-        read_bank, _draw, role = self.adapter.on(device, dtype)
+        return self._encode_slots(dm, device, dtype, transformer_options, self.adapter, self.slots)
+
+    def _encode_slots(self, dm, device, dtype, transformer_options, adapter, slots) -> List[RefCache]:
+        read_bank, _draw, role = adapter.on(device, dtype)
         to = {k: v for k, v in (transformer_options or {}).items() if k not in _DROP_FOR_ENCODE}
         to[ENC_KEY] = _Encode(read_bank, self._get_ops())
         hook = None
@@ -1261,7 +1346,7 @@ class Reader:
         caches: List[RefCache] = []
         heads = dm.layers[0].num_heads
         try:
-            for slot in self.slots:
+            for slot in slots:
                 parts = []
                 for r in slot.refs:
                     part = dm.preprocess_refs([r.latent.to(device=device, dtype=dtype)], to)
@@ -1276,26 +1361,51 @@ class Reader:
                 hook.remove()
         return caches
 
-    def caches_for(self, dm, x, transformer_options=None) -> List[RefCache]:
-        key = (self.adapter.token, self.digest, model_token(dm), self._weights_uuid(), str(x.device), x.dtype)
-        caches = STORE.get(key)
-        if caches is None:
+    def caches_for(self, dm, x, transformer_options=None) -> _CacheSet:
+        style_reader = self.style_reader if (self.style_reader is not None and self.style_reader.active) else None
+        char_active = self.char_active
+        if style_reader is not None:
+            key = (
+                "dual", self.adapter.token, self.digest, style_reader.adapter.token, style_reader.digest,
+                model_token(dm), self._weights_uuid(), str(x.device), x.dtype,
+            )
+        else:
+            key = (self.adapter.token, self.digest, model_token(dm), self._weights_uuid(), str(x.device), x.dtype)
+        entry = STORE.get(key)
+        if entry is None:
             STORE.clear()
             release_all_adapters(except_token=self.adapter.token)
             t0 = time.perf_counter()
-            caches = self.encode(dm, x.device, x.dtype, transformer_options)
-            STORE.put(key, caches)
-            STORE.encodes += 1
-            total_mb = sum(c.nbytes for c in caches) / (2 ** 20)
+            char_caches = (
+                self._encode_slots(dm, x.device, x.dtype, transformer_options, self.adapter, self.slots)
+                if char_active else []
+            )
+            style_caches = None
+            if style_reader is not None:
+                style_caches = style_reader._encode_slots(
+                    dm, x.device, x.dtype, transformer_options, style_reader.adapter, style_reader.slots,
+                )
+            entry = _CacheSet(char_caches, style_caches)
+            STORE.put(key, entry)
+            STORE.encodes += (1 if char_active else 0) + (1 if style_caches is not None else 0)
+            total_mb = sum(c.nbytes for c in char_caches) / (2 ** 20)
             key_summary = ", ".join(
                 f"{slot.name}:{'+'.join(str(n) for n in cache.sizes)}"
-                for slot, cache in zip(self.slots, caches)
+                for slot, cache in zip(self.slots, char_caches)
             )
+            slot_count = len(char_caches)
+            if style_caches is not None:
+                total_mb += sum(c.nbytes for c in style_caches) / (2 ** 20)
+                style_summary = ", ".join(
+                    f"style:{'+'.join(str(n) for n in cache.sizes)}" for cache in style_caches
+                )
+                key_summary = f"{key_summary} | {style_summary}" if key_summary else style_summary
+                slot_count += len(style_caches)
             log.info(
                 "[MOSS:SNAPREF] %s: %d slot(s) encoded in %.2fs [%s], K/V %.0f MB",
-                self.adapter.name, len(caches), time.perf_counter() - t0, key_summary, total_mb,
+                self.adapter.name, slot_count, time.perf_counter() - t0, key_summary, total_mb,
             )
-        return caches
+        return entry
 
     def _plan_from_weights(
         self,
@@ -1339,7 +1449,9 @@ class Reader:
 
     def wrapper(self, executor, x, timestep, context, transformer_options={}, **kwargs):
         cu = list(transformer_options.get("cond_or_uncond") or [0])
-        if not self.active or (0 not in cu and self.uncond_scale <= 0.0):
+        style_reader = self.style_reader if (self.style_reader is not None and self.style_reader.active) else None
+        char_active = self.char_active
+        if not (char_active or style_reader is not None) or (0 not in cu and self.uncond_scale <= 0.0):
             return executor(x, timestep, context, transformer_options, **kwargs)
         if kwargs.get("ref_kv") is not None or len(kwargs.get("ref_latents") or ()) > 0:
             raise RuntimeError(
@@ -1347,47 +1459,75 @@ class Reader:
                 "Use one or the other."
             )
         router = None
-        if self.regional and self.attention_routed:
+        if char_active and self.regional and self.attention_routed:
             from .soya_moss_attention_routing import MOSS_ATTN_ROUTER_KEY
             router = transformer_options.get(MOSS_ATTN_ROUTER_KEY)
             if router is not None and router.is_warming_up():
                 return executor(x, timestep, context, transformer_options, **kwargs)
         dm = executor.class_obj
         install(dm)
-        caches = self.caches_for(dm, x, transformer_options)
-        if not any(c.total > 0 for c in caches):
+        entry = self.caches_for(dm, x, transformer_options)
+        caches = entry.char
+        style_caches = entry.style if style_reader is not None else None
+        char_ok = char_active and any(c.total > 0 for c in caches)
+        style_ok = style_reader is not None and bool(style_caches) and style_caches[0].total > 0
+        if not char_ok and not style_ok:
             return executor(x, timestep, context, transformer_options, **kwargs)
         f_shift = float(context.shape[1])
-        for cache in caches:
-            cache.rotate_to(f_shift)
-        biases = [self._slot_bias(slot, cache) for slot, cache in zip(self.slots, caches)]
-        _read, draw, _role = self.adapter.on(x.device, x.dtype)
+        if char_ok:
+            for cache in caches:
+                cache.rotate_to(f_shift)
+        if style_ok:
+            for cache in style_caches:
+                cache.rotate_to(f_shift)
+        biases = []
+        draw = None
         h, w = int(x.shape[-2]), int(x.shape[-1])
         union_idx = None
         slot_plans = None
-        if self.regional:
-            if self.attention_routed and router is not None:
-                active_indices = [idx for idx, cache in enumerate(caches) if cache.total > 0]
-                if not active_indices:
-                    return executor(x, timestep, context, transformer_options, **kwargs)
-                weights = router.weights_for(
-                    [self.slots[idx].name for idx in active_indices], h, w, x.device, x.dtype,
-                )
-                if weights is None:
-                    return executor(x, timestep, context, transformer_options, **kwargs)
-                union_idx, slot_plans = self._plan_from_weights(
-                    weights, active_indices, caches, biases, h, w, x.device,
-                )
-            else:
-                union_idx, slot_plans = self._build_regional_plan(caches, biases, h, w, x.device, x.dtype)
-            if union_idx is None:
-                return executor(x, timestep, context, transformer_options, **kwargs)
-        elif caches[0].total == 0:
+        if char_ok:
+            biases = [self._slot_bias(slot, cache) for slot, cache in zip(self.slots, caches)]
+            _read, draw, _role = self.adapter.on(x.device, x.dtype)
+            if self.regional:
+                if self.attention_routed and router is not None:
+                    active_indices = [idx for idx, cache in enumerate(caches) if cache.total > 0]
+                    if not active_indices:
+                        char_ok = False
+                    else:
+                        weights = router.weights_for(
+                            [self.slots[idx].name for idx in active_indices], h, w, x.device, x.dtype,
+                        )
+                        if weights is None:
+                            char_ok = False
+                        else:
+                            union_idx, slot_plans = self._plan_from_weights(
+                                weights, active_indices, caches, biases, h, w, x.device,
+                            )
+                else:
+                    union_idx, slot_plans = self._build_regional_plan(caches, biases, h, w, x.device, x.dtype)
+                if char_ok and union_idx is None:
+                    char_ok = False
+                    slot_plans = None
+            elif not caches or caches[0].total == 0:
+                char_ok = False
+        if not char_ok and not style_ok:
             return executor(x, timestep, context, transformer_options, **kwargs)
-        run = _Run(
-            self._get_ops(), caches, draw, self._lam_on(x.device), biases, h * w,
-            self.uncond_scale, union_idx=union_idx, slot_plans=slot_plans,
-        )
+        ops = self._get_ops()
+        if char_ok:
+            run = _Run(
+                ops, caches, draw, self._lam_on(x.device), biases, h * w,
+                self.uncond_scale, union_idx=union_idx, slot_plans=slot_plans,
+            )
+        else:
+            run = _Run(ops, [], None, None, [], h * w, self.uncond_scale)
+        if style_ok:
+            style_cache = style_caches[0]
+            _style_read, style_draw, _style_role = style_reader.adapter.on(x.device, x.dtype)
+            style_bias = style_reader._slot_bias(style_reader.slots[0], style_cache)
+            run.style = _Run(
+                ops, [style_cache], style_draw, style_reader._lam_on(x.device), [style_bias],
+                h * w, self.uncond_scale,
+            )
         to = dict(transformer_options)
         to[RUN_KEY] = run
         return executor(x, timestep, context, to, **kwargs)
@@ -1710,6 +1850,15 @@ class SoyaMossSnapRefV2_mdsoya:
         if background not in BACKGROUNDS:
             background = "auto"
 
+        reference_mode = "cs" if reference.get("reference_mode") == "cs" else "char"
+        try:
+            style_share = float(reference.get("style_share", 0.5))
+        except (TypeError, ValueError):
+            style_share = 0.5
+        if not math.isfinite(style_share):
+            style_share = 0.5
+        style_share = min(1.0, max(0.0, style_share))
+
         assets = payload.get("assets") if isinstance(payload.get("assets"), dict) else {}
         grouped: "OrderedDict[str, tuple[str, list[dict]]]" = OrderedDict()
         for entry in (reference.get("pictures") or []):
@@ -1747,6 +1896,17 @@ class SoyaMossSnapRefV2_mdsoya:
         dm = model.get_model_object("diffusion_model")
         check_model(dm, model_token(dm))
         check_adapter_fits(ad, dm)
+        if reference_mode == "cs" and getattr(ad, "style", None) is None:
+            log.warning("[MOSS:SNAPREF] %s has no SnapRef Moss v4 style reader; falling back to char mode", ad.name)
+            reference_mode = "char"
+        if reference_mode == "cs":
+            char_strength = strength * (1.0 - style_share)
+            style_strength = strength * style_share
+        else:
+            char_strength = strength
+            style_strength = 0.0
+        prepare_char = char_strength > 0.0
+        prepare_style = reference_mode == "cs" and style_strength > 0.0
 
         layout = read_field(payload, "moss", {})
         layout = layout if isinstance(layout, dict) else {}
@@ -1771,57 +1931,90 @@ class SoyaMossSnapRefV2_mdsoya:
 
         slots: List[CharacterSlot] = []
         notes: List[str] = []
+        style_refs: List[Reference] = []
         for key, (display_name, entries) in grouped.items():
             slot_boxes = boxes_by_name.get(key) if regional else None
+            skip_char = False
             if regional and not attention_routed and not slot_boxes:
                 log.warning(
                     "[MOSS:SNAPREF] skipping character %r in multi-character regional mode: no matching bbox in moss.items",
                     display_name,
                 )
-                continue
-            if attention_routed and scene_names and key not in scene_names:
+                skip_char = True
+            elif attention_routed and scene_names and key not in scene_names:
                 log.warning(
                     "[MOSS:SNAPREF] skipping character %r in attention-routed multi-character mode: not present in moss.items",
                     display_name,
                 )
+                skip_char = True
+            if skip_char and not prepare_style:
                 continue
             refs: List[Reference] = []
             for idx, entry in enumerate(entries, start=1):
                 raw_bytes = asset_bytes(payload, entry["asset"])
                 kind = str(entry.get("kind") or "representative")
                 label = f"{display_name}#{idx}({kind})"
-                ref = _prepare_reference_from_bytes(
-                    model, vae, dm, raw_bytes,
-                    weight=entry["weight"],
-                    label=label,
-                    background=background,
-                    max_pixels=max_pixels,
-                    matting_dirs=matting_dirs,
-                    sequential_offload=sequential_offload,
-                    cache_max=snapref_cache_max,
-                )
-                refs.append(ref)
-                notes.append(ref.note)
+                if not skip_char and prepare_char:
+                    ref = _prepare_reference_from_bytes(
+                        model, vae, dm, raw_bytes,
+                        weight=entry["weight"],
+                        label=label,
+                        background=background,
+                        max_pixels=max_pixels,
+                        matting_dirs=matting_dirs,
+                        sequential_offload=sequential_offload,
+                        cache_max=snapref_cache_max,
+                    )
+                    refs.append(ref)
+                    notes.append(ref.note)
+                if prepare_style:
+                    style_ref = _prepare_reference_from_bytes(
+                        model, vae, dm, raw_bytes,
+                        weight=entry["weight"],
+                        label=label,
+                        background="keep",
+                        max_pixels=max_pixels,
+                        matting_dirs=matting_dirs,
+                        sequential_offload=sequential_offload,
+                        cache_max=snapref_cache_max,
+                    )
+                    style_refs.append(style_ref)
             if refs:
                 slots.append(CharacterSlot(display_name, refs, boxes=slot_boxes))
 
-        if not slots:
+        if not slots and not style_refs:
             return (model,)
 
+        style_reader = None
+        if prepare_style and style_refs:
+            style_reader = Reader(
+                ad.style,
+                [CharacterSlot("style", style_refs)],
+                strength=style_strength,
+                uncond_scale=1.0 - fidelity,
+                base_model=model.model,
+            )
         reader = Reader(
             ad,
             slots,
-            strength=strength,
+            strength=char_strength,
             uncond_scale=1.0 - fidelity,
             regional=regional,
             attention_routed=attention_routed,
             base_model=model.model,
+            style_reader=style_reader,
         )
         mode_label = (
             "regional-attention" if attention_routed else ("regional-bbox" if regional else "global")
         )
+        style_note = ""
+        if style_reader is not None:
+            style_note = (
+                f", ref_mode=cs share={style_share:g} style_strength={style_strength:g} "
+                f"style_refs={len(style_refs)}"
+            )
         log.info(
-            "[MOSS:SNAPREF] %s (%s): mode=%s slots=%d [%s], strength=%g, fidelity=%g, mp=%g, bg=%s",
+            "[MOSS:SNAPREF] %s (%s): mode=%s slots=%d [%s], strength=%g, fidelity=%g, mp=%g, bg=%s%s",
             ad.name,
             "/".join(sorted(ad.stored)),
             mode_label,
@@ -1831,6 +2024,7 @@ class SoyaMossSnapRefV2_mdsoya:
             fidelity,
             megapixels,
             background,
+            style_note,
         )
         return (reader.patch(model),)
 

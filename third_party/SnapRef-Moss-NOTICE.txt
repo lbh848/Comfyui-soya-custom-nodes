@@ -20,5 +20,5 @@ SOYA modifications:
   - Embedded Base64 reference image loading from MOSS V2 JSON transport.
   - Per-character multi-reference grouping and MOSS BBox regional attention routing
     for multi-character scenes and multi-panel manga layouts.
-  - SnapRef Moss v4 files are read through their embedded character reader only.
+  - SnapRef Moss v4 files are read through their embedded character reader and, in cs reference mode, their top-level style reader.
   - Integration with SOYA model memory phases and ComfyUI model/LoRA paths.
