@@ -37,6 +37,8 @@ _OOM_BACKOFF_STEP_BYTES = 512 * _MIB
 _PREFETCH_EXTRA_MARGIN_BYTES = 256 * _MIB
 _EVICT_SYNC_MARGIN_BYTES = 128 * _MIB
 _MIN_PIN_TENSOR_BYTES = 64 * 1024
+_MIN_FREE_VRAM_BYTES = 1 * _GIB
+_RESIDUAL_WARN_BYTES = 1 * _GIB
 
 _INSTALLED = False
 _ENABLED = False
@@ -256,6 +258,8 @@ class _SwapModelState:
         self.gpu_bytes: int = 0
         self.stream_budget: int = 0
         self.streaming_hooks_active: bool = False
+        self.last_used: int = 0
+        self.spill_warned: bool = False
         self._wrapped_embeddings: list[tuple[Any, Any, bool]] = []
         self._registered_module_ids: list[int] = []
         self._finalizer: weakref.finalize | None = None
@@ -421,14 +425,11 @@ class _SwapModelState:
         self._wrapped_embeddings.append((module, orig_forward_cast, orig_cast_flag))
 
     def _infer_unit_location(self, unit: _SwapUnit) -> str:
-        gpu_bytes = 0
         for entry in unit.entries:
             tensor = unit.current_tensor(entry)
-            if tensor is None or _tensor_is_meta(tensor):
-                continue
-            if _tensor_device(tensor).type == "cuda":
-                gpu_bytes += entry.nbytes
-        return "gpu" if gpu_bytes > 0 else "cpu"
+            if tensor is not None and _tensor_device(tensor).type == "cuda":
+                return "gpu"
+        return "cpu"
 
     def refresh_unit_slots(self, unit: _SwapUnit) -> int:
         """Rebuild byte accounting and location for ``unit`` after external patching."""
@@ -547,6 +548,9 @@ class BidirectionalSwapEngine:
         self._total_gpu_bytes: int = 0
         self._pinned_bytes_used: int = 0
         self._oom_backoff_bytes: int = 0
+        self._last_external_used: dict[int, int] = {}
+        self._use_counter: int = 0
+        self._discarded_models: list[str] = []
         self._in_hook = threading.local()
 
         total_ram = _total_system_ram()
@@ -584,8 +588,10 @@ class BidirectionalSwapEngine:
         self,
         state_ref: weakref.ReferenceType[_SwapModelState],
         mod_ids: tuple[int, ...],
+        model_name: str,
     ) -> None:
         with self._lock:
+            self._discarded_models.append(model_name)
             for mod_id in mod_ids:
                 existing = self._module_registry.get(mod_id)
                 if existing is not None and (
@@ -680,6 +686,60 @@ class BidirectionalSwapEngine:
         self._total_gpu_bytes = total
         return total
 
+    def _reconcile_unit_locations(self) -> None:
+        """Re-read unit locations from the tensors; resident units cost one device check each."""
+        drifted: dict[str, int] = {}
+        for state in self._live_states():
+            for unit in state.units:
+                if unit.kind != "cpu_only" and unit.location != state._infer_unit_location(unit):
+                    state.refresh_unit_slots(unit)
+                    drifted[state.model_name] = drifted.get(state.model_name, 0) + 1
+        self._recompute_global_gpu_bytes()
+        if drifted:
+            LOGGER.warning(
+                "[Soya:WorkshopVRAM] Corrected stale unit locations: %s",
+                ", ".join(f"{name} ({count})" for name, count in drifted.items()),
+            )
+
+    def _memory_snapshot(self, device: Any) -> tuple[int, int]:
+        """Physically free VRAM and available RAM in bytes."""
+        import torch
+
+        free_cuda, _ = torch.cuda.mem_get_info(_normalize_device(device))
+        return int(free_cuda), _available_system_ram() or 0
+
+    def _log_memory_change(self, message: str, device: Any, before: tuple[int, int]) -> None:
+        after = self._memory_snapshot(device)
+        LOGGER.info(
+            "[Soya:WorkshopVRAM] %s (free VRAM %.1f -> %.1f MiB, free RAM %.1f -> %.1f MiB)",
+            message, before[0] / _MIB, after[0] / _MIB, before[1] / _MIB, after[1] / _MIB,
+        )
+
+    def _log_moved_to_ram(self, reason: str, moved: dict[str, int], device: Any, before: tuple[int, int]) -> None:
+        if any(moved.values()):
+            names = ", ".join(f"{name} {nbytes / _MIB:.1f} MiB" for name, nbytes in moved.items() if nbytes)
+            self._log_memory_change(f"{reason}: moved {names} to RAM", device, before)
+
+    def _release_discarded_models(self, device: Any) -> None:
+        """Reclaim VRAM of models ComfyUI dropped since the last load.
+
+        Modules in reference cycles (SnapRef Moss patched blocks) outlive their model until a
+        collection, and freed blocks stay in torch's pool until it is trimmed.
+        """
+        import torch
+        from .soya_model_memory import _release_aux_gpu_caches
+
+        with self._lock:
+            if not self._discarded_models:
+                return
+            before = self._memory_snapshot(device)
+            _release_aux_gpu_caches("model discard")
+            gc.collect()
+            torch.cuda.empty_cache()
+            names = ", ".join(dict.fromkeys(self._discarded_models))
+            self._discarded_models.clear()
+            self._log_memory_change(f"Discarded {names}; next use re-reads the model file", device, before)
+
     def register_state_modules(self, state: _SwapModelState) -> None:
         state_ref = weakref.ref(state)
         self._states.append(state_ref)
@@ -694,6 +754,7 @@ class BidirectionalSwapEngine:
                 self._cleanup_registered_modules,
                 state_ref,
                 tuple(mod_ids),
+                state.model_name,
             )
 
     def get_or_create_state(self, real_model: Any) -> _SwapModelState:
@@ -767,21 +828,62 @@ class BidirectionalSwapEngine:
         except Exception:
             pass
 
-    def _compute_weight_budget(
+    def _external_used_bytes(self, dev: Any, total_vram: int, *, trim: bool) -> int:
+        """VRAM used outside torch's pool.
+
+        On Windows the pool can grow past physical VRAM, and ``total - free - reserved`` then
+        under-reports. Keep the last reading taken while the pool still fit on the card.
+        """
+        import torch
+
+        idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        last = self._last_external_used.get(idx, 0)
+        reserved = int(torch.cuda.memory_reserved(dev))
+        if trim and reserved + last > total_vram:
+            torch.cuda.empty_cache()
+            reserved = int(torch.cuda.memory_reserved(dev))
+        free_cuda, _ = torch.cuda.mem_get_info(dev)
+        external_used = max(0, total_vram - int(free_cuda) - reserved)
+        if reserved + last > total_vram:
+            return max(external_used, last)
+        self._last_external_used[idx] = external_used
+        return external_used
+
+    def _load_weight_budget(
         self,
         device: Any,
         *,
         memory_required: int = 0,
         minimum_memory_required: int | None = None,
     ) -> int:
+        """Weight budget between forwards, charging allocated torch memory that is not a tracked weight."""
+        import torch
+
+        self._reap_all_pending(force=True)
+        self._reconcile_unit_locations()
+        return self._compute_weight_budget(
+            device,
+            memory_required=memory_required,
+            minimum_memory_required=minimum_memory_required,
+            untracked_bytes=max(0, int(torch.cuda.memory_allocated(device)) - self._total_gpu_bytes),
+            trim=True,
+        )
+
+    def _compute_weight_budget(
+        self,
+        device: Any,
+        *,
+        memory_required: int = 0,
+        minimum_memory_required: int | None = None,
+        untracked_bytes: int = 0,
+        trim: bool = False,
+    ) -> int:
         import torch
         import comfy.model_management as model_management
 
         dev = _normalize_device(device)
         total_vram = int(torch.cuda.get_device_properties(dev).total_memory)
-        free_cuda, _ = torch.cuda.mem_get_info(dev)
-        reserved = int(torch.cuda.memory_reserved(dev))
-        external_used = max(0, total_vram - int(free_cuda) - reserved)
+        external_used = self._external_used_bytes(dev, total_vram, trim=trim)
 
         if total_vram <= int(8.5 * _GIB):
             base_headroom = int(2.2 * _GIB)
@@ -791,7 +893,8 @@ class BidirectionalSwapEngine:
             base_headroom = int(2.8 * _GIB)
 
         extra_req = max(int(memory_required or 0), int(minimum_memory_required or 0))
-        headroom = max(base_headroom, extra_req + int(model_management.extra_reserved_memory()))
+        # An explicit request already leaves slack above the base headroom, so untracked memory only adds to the base.
+        headroom = max(base_headroom + untracked_bytes, extra_req + int(model_management.extra_reserved_memory()))
         budget = max(_MIN_WEIGHT_BUDGET_BYTES, total_vram - external_used - headroom - self._oom_backoff_bytes)
 
         vram_state = model_management.vram_state
@@ -801,17 +904,18 @@ class BidirectionalSwapEngine:
             budget = min(budget, 1024 * _MIB)
         return max(_MIN_WEIGHT_BUDGET_BYTES, budget)
 
-    def _ensure_free_cuda_for_h2d(self, device: Any, needed_bytes: int, *, margin: int = _EVICT_SYNC_MARGIN_BYTES) -> None:
+    def _ensure_free_cuda_for_h2d(self, device: Any, needed_bytes: int, *, margin: int = _EVICT_SYNC_MARGIN_BYTES) -> int:
+        """Trim torch's pool when VRAM is short; return the bytes still missing."""
         import torch
 
         dev = _normalize_device(device)
         free_cuda, _ = torch.cuda.mem_get_info(dev)
         if int(free_cuda) >= needed_bytes + margin:
-            return
+            return 0
         self._reap_all_pending(force=False)
         free_cuda, _ = torch.cuda.mem_get_info(dev)
         if int(free_cuda) >= needed_bytes + margin:
-            return
+            return 0
         _, d2h_stream = self._get_streams(dev)
         try:
             d2h_stream.synchronize()
@@ -819,6 +923,24 @@ class BidirectionalSwapEngine:
             pass
         self._reap_all_pending(force=True)
         torch.cuda.empty_cache()
+        free_cuda, _ = torch.cuda.mem_get_info(dev)
+        return max(0, needed_bytes + margin - int(free_cuda))
+
+    def _make_room(self, device: Any, needed_bytes: int, evict_next: Any, *, margin: int = _EVICT_SYNC_MARGIN_BYTES) -> bool:
+        """Evict until ``needed_bytes`` are physically free; Windows would spill to shared memory without an OOM."""
+        while True:
+            missing = self._ensure_free_cuda_for_h2d(device, needed_bytes, margin=margin)
+            if missing <= 0:
+                return True
+            evicted_any = False
+            while missing > 0:
+                freed = evict_next()
+                if freed is None:
+                    break
+                evicted_any = True
+                missing -= freed
+            if not evicted_any:
+                return False
 
     def _restore_unit_from_backup_to_cpu(
         self,
@@ -1126,26 +1248,22 @@ class BidirectionalSwapEngine:
         import comfy.model_management as model_management
 
         dev = _normalize_device(device)
-        # Prefer LRU models first (current_loaded_models is MRU-first).
-        ordered_states: list[tuple[_SwapModelState, Any | None]] = []
-        seen_state_ids: set[int] = set()
-        for loaded in reversed(model_management.current_loaded_models):
-            patcher = loaded.model
-            if patcher is None or _normalize_device(patcher.load_device) != dev:
-                continue
-            real_model = getattr(patcher, "model", None)
-            if real_model is None:
-                continue
-            state = getattr(real_model, "_soya_workshop_vram_state", None)
-            if state is None or id(state) in exclude_states or id(state) in seen_state_ids:
-                continue
-            seen_state_ids.add(id(state))
-            ordered_states.append((state, patcher))
+        patchers: dict[int, Any] = {}
+        for loaded in model_management.current_loaded_models:
+            state = getattr(getattr(loaded.model, "model", None), "_soya_workshop_vram_state", None)
+            if state is not None:
+                patchers[id(state)] = loaded.model
 
-        for state in self._live_states():
-            if id(state) in exclude_states or id(state) in seen_state_ids:
+        # Least recently loaded first, including models ComfyUI no longer lists.
+        ordered_states: list[tuple[_SwapModelState, Any | None]] = []
+        for state in sorted(self._live_states(), key=lambda s: s.last_used):
+            if id(state) in exclude_states:
                 continue
-            patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
+            patcher = patchers.get(id(state))
+            if patcher is None and state.active_patcher_ref is not None:
+                patcher = state.active_patcher_ref()
+            if patcher is not None and _normalize_device(patcher.load_device) != dev:
+                continue
             ordered_states.append((state, patcher))
 
         evictable: list[tuple[_SwapModelState, _SwapUnit, Any | None]] = []
@@ -1203,9 +1321,22 @@ class BidirectionalSwapEngine:
         dev = _normalize_device(device)
         active_state_ids = {id(state) for _, state in active_pairs}
         evictable = self._collect_evictable_units(exclude_states=active_state_ids, device=dev)
-        swapped_out_bytes = 0
+        load_name = "Load " + ", ".join(state.model_name for _, state in active_pairs)
+        before = self._memory_snapshot(dev)
+        moved: dict[str, int] = {}
+
+        def evict_next() -> int | None:
+            if not evictable:
+                return None
+            v_state, v_unit, v_patcher = evictable.pop(0)
+            freed = self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+            moved[v_state.model_name] = moved.get(v_state.model_name, 0) + freed
+            return freed
 
         for patcher, state in active_pairs:
+            self._use_counter += 1
+            state.last_used = self._use_counter
+            state.spill_warned = False
             state.active_patcher_ref = weakref.ref(patcher)
             state.stream_budget = weight_budget
             self._sync_patcher_uuid(patcher, state, dev, force_patch_weights=force_patch_weights)
@@ -1221,28 +1352,42 @@ class BidirectionalSwapEngine:
                 incoming.append((patcher, state, unit))
 
         # First account for already-resident active units; evict inactive models if over budget.
-        while self._total_gpu_bytes > weight_budget and evictable:
-            v_state, v_unit, v_patcher = evictable.pop(0)
-            swapped_out_bytes += self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+        while self._total_gpu_bytes > weight_budget and evict_next() is not None:
+            pass
+        # A fragmented pool can fill the card even when the tracked weights fit the budget.
+        self._make_room(dev, 0, evict_next, margin=_MIN_FREE_VRAM_BYTES)
 
         # Interleaved full-duplex bidirectional exchange loop.
+        vram_full = False
+        unfit_bytes = 0
         for patcher, state, in_unit in incoming:
             if in_unit.location == "gpu":
                 self._patch_unit_if_needed(patcher, state, in_unit, dev)
                 continue
-            while self._total_gpu_bytes + in_unit.nbytes > weight_budget and evictable:
-                v_state, v_unit, v_patcher = evictable.pop(0)
-                swapped_out_bytes += self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+            if vram_full and in_unit.kind == "block":
+                continue
+            while self._total_gpu_bytes + in_unit.nbytes > weight_budget and evict_next() is not None:
                 self._reap_all_pending(force=False)
             if self._total_gpu_bytes + in_unit.nbytes > weight_budget:
                 # Leave remaining units in RAM for intra-model streaming.
                 continue
+            if not self._make_room(dev, in_unit.nbytes, evict_next):
+                if in_unit.kind == "block":
+                    vram_full = True
+                    continue
+                unfit_bytes += in_unit.nbytes
             self._move_unit_h2d(state, in_unit, dev)
             self._patch_unit_if_needed(patcher, state, in_unit, dev)
             self._reap_unit_pending(in_unit, force=False)
 
         self._sync_device_streams(dev)
         self._reap_all_pending(force=True)
+        self._log_moved_to_ram(load_name, moved, dev, before)
+        if unfit_bytes:
+            LOGGER.warning(
+                "[Soya:WorkshopVRAM] %s: %.1f MiB cannot stream and no VRAM is left to free; it may spill to shared memory",
+                load_name, unfit_bytes / _MIB,
+            )
 
         for patcher, state in active_pairs:
             state.recompute_gpu_bytes()
@@ -1255,7 +1400,7 @@ class BidirectionalSwapEngine:
             state.sync_streaming_hooks(dev)
 
         self._recompute_global_gpu_bytes()
-        return swapped_out_bytes
+        return sum(moved.values())
 
     def load_models_gpu(
         self,
@@ -1290,6 +1435,7 @@ class BidirectionalSwapEngine:
 
         model_management.cleanup_models_gc()
         _prune_dead_loaded_models()
+        self._release_discarded_models(model_management.get_torch_device())
 
         # Order-preserving dedup matching ComfyUI core.
         models_temp: dict[Any, None] = {}
@@ -1385,7 +1531,7 @@ class BidirectionalSwapEngine:
                         active_pairs.append((patcher, state))
 
                     with torch.cuda.device(dev):
-                        budget = self._compute_weight_budget(
+                        budget = self._load_weight_budget(
                             dev,
                             memory_required=memory_required,
                             minimum_memory_required=minimum_memory_required,
@@ -1409,7 +1555,7 @@ class BidirectionalSwapEngine:
                             self._oom_backoff_bytes += _OOM_BACKOFF_STEP_BYTES
                             self.offload_device_units(dev, memory_to_free=None)
                             torch.cuda.empty_cache()
-                            retry_budget = self._compute_weight_budget(
+                            retry_budget = self._load_weight_budget(
                                 dev,
                                 memory_required=memory_required,
                                 minimum_memory_required=minimum_memory_required,
@@ -1509,16 +1655,22 @@ class BidirectionalSwapEngine:
         patcher: Any | None,
     ) -> None:
         exclude = {unit.unit_id}
-        evicted_any = False
-        while self._total_gpu_bytes + unit.nbytes > budget:
+
+        def evict_next() -> int | None:
             victim = self._pick_streaming_victim(state, exclude_units=exclude, device=device)
             if victim is None:
-                break
+                return None
             v_state, v_unit, v_patcher = victim
-            self._move_unit_d2h(v_state, v_unit, device, allow_pin=True, patcher=v_patcher)
-            evicted_any = True
-        if evicted_any:
-            self._ensure_free_cuda_for_h2d(device, unit.nbytes)
+            return self._move_unit_d2h(v_state, v_unit, device, allow_pin=True, patcher=v_patcher)
+
+        while self._total_gpu_bytes + unit.nbytes > budget and evict_next() is not None:
+            pass
+        if not self._make_room(device, unit.nbytes, evict_next) and not state.spill_warned:
+            state.spill_warned = True
+            LOGGER.warning(
+                "[Soya:WorkshopVRAM] %s: no VRAM left to free for a %.1f MiB unit; it may spill to shared memory",
+                state.model_name, unit.nbytes / _MIB,
+            )
         self._move_unit_h2d(state, unit, device)
 
     def on_block_exit(self, state: _SwapModelState, unit: _SwapUnit) -> None:
@@ -1600,6 +1752,8 @@ class BidirectionalSwapEngine:
         allow_backup_revert: bool = True,
     ) -> int:
         del device_to
+        import torch
+
         real_model = getattr(patcher, "model", None)
         if real_model is None:
             return 0
@@ -1611,6 +1765,7 @@ class BidirectionalSwapEngine:
             return 0
         with self._lock:
             freed = 0
+            before = self._memory_snapshot(dev)
             limit = None if memory_to_free is None else int(memory_to_free)
             groups = (
                 reversed(state.lazy_units),
@@ -1641,6 +1796,9 @@ class BidirectionalSwapEngine:
             else:
                 state.sync_streaming_hooks(dev)
             self._recompute_global_gpu_bytes()
+            if freed:
+                torch.cuda.empty_cache()
+                self._log_moved_to_ram("Offload", {state.model_name: freed}, dev, before)
             return freed
 
     def offload_models(self, models: list[Any], device: Any, memory_to_free: int | None = None) -> int:
@@ -1659,13 +1817,18 @@ class BidirectionalSwapEngine:
     def offload_device_units(self, device: Any, *, memory_to_free: int | None = None, allow_pin: bool = True) -> int:
         dev = _normalize_device(device)
         freed = 0
+        before = self._memory_snapshot(dev)
+        moved: dict[str, int] = {}
         limit = None if memory_to_free is None else int(memory_to_free)
         for state, unit, patcher in self._collect_evictable_units(exclude_states=set(), device=dev):
             if limit is not None and freed >= limit:
                 break
-            freed += self._move_unit_d2h(state, unit, dev, allow_pin=allow_pin, patcher=patcher)
+            nbytes = self._move_unit_d2h(state, unit, dev, allow_pin=allow_pin, patcher=patcher)
+            moved[state.model_name] = moved.get(state.model_name, 0) + nbytes
+            freed += nbytes
         self._sync_device_streams(dev)
         self._reap_all_pending(force=True)
+        self._log_moved_to_ram("Offload", moved, dev, before)
         for state in self._live_states():
             state.recompute_gpu_bytes()
             real_model = state.real_model()
@@ -1682,6 +1845,9 @@ class BidirectionalSwapEngine:
 
         with self._lock:
             freed = 0
+            moved: dict[str, int] = {}
+            current_device = torch.device("cuda", torch.cuda.current_device())
+            before = self._memory_snapshot(current_device)
             states = self._live_states()
             if states:
                 for idx, (h2d, d2h) in list(self._streams.items()):
@@ -1693,19 +1859,21 @@ class BidirectionalSwapEngine:
                         d2h.synchronize()
                     except Exception:
                         pass
+                self._reap_all_pending(force=True)
+                self._reconcile_unit_locations()
                 for state in states:
                     state.remove_streaming_hooks()
                     patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
                     dev = (
                         _normalize_device(patcher.load_device)
                         if patcher is not None and _normalize_device(patcher.load_device).type == "cuda"
-                        else torch.device("cuda", torch.cuda.current_device())
+                        else current_device
                     )
                     for unit in state.units:
                         if unit.kind == "cpu_only":
                             continue
                         if unit.location == "gpu":
-                            freed += self._move_unit_d2h(
+                            nbytes = self._move_unit_d2h(
                                 state,
                                 unit,
                                 dev,
@@ -1713,6 +1881,8 @@ class BidirectionalSwapEngine:
                                 patcher=patcher,
                                 allow_backup_revert=False,
                             )
+                            moved[state.model_name] = moved.get(state.model_name, 0) + nbytes
+                            freed += nbytes
                         # Drop any pinned CPU storage back to pageable RAM for external runtimes.
                         if unit.pinned_bytes > 0:
                             self._reap_unit_pending(unit, force=True)
@@ -1758,6 +1928,15 @@ class BidirectionalSwapEngine:
                     torch.cuda.ipc_collect()
                 except Exception:
                     pass
+            self._log_moved_to_ram("Release all", moved, current_device, before)
+            residual = int(torch.cuda.memory_allocated(current_device))
+            if residual >= _RESIDUAL_WARN_BYTES:
+                LOGGER.warning(
+                    "[Soya:WorkshopVRAM] Release all: %.1f MiB of torch VRAM is still allocated outside managed models",
+                    residual / _MIB,
+                )
+            elif freed:
+                LOGGER.info("[Soya:WorkshopVRAM] Release all: %.1f MiB of torch VRAM remains allocated", residual / _MIB)
             return freed
 
     def handle_unpatch_model(self, original_unpatch, patcher: Any, device_to: Any = None, unpatch_weights: bool = True):
@@ -1929,7 +2108,9 @@ def install_workshop_vram_manager() -> bool:
                 if device is not None and memory_required < 1e29:
                     dev = _normalize_device(device)
                     if dev is not None and dev.type == "cuda":
-                        need = max(0, int(memory_required) - int(model_management.get_free_memory(dev)))
+                        # get_free_memory also counts pool blocks that cannot be returned to the driver.
+                        with engine._lock:
+                            need = engine._ensure_free_cuda_for_h2d(dev, int(memory_required), margin=0)
                         if need > 0:
                             keep_ids = {
                                 lm.model.clone_base_uuid
