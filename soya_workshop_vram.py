@@ -37,7 +37,6 @@ _OOM_BACKOFF_STEP_BYTES = 512 * _MIB
 _PREFETCH_EXTRA_MARGIN_BYTES = 256 * _MIB
 _EVICT_SYNC_MARGIN_BYTES = 128 * _MIB
 _MIN_PIN_TENSOR_BYTES = 64 * 1024
-_MIN_FREE_VRAM_BYTES = 1 * _GIB
 _RESIDUAL_WARN_BYTES = 1 * _GIB
 
 _INSTALLED = False
@@ -485,6 +484,21 @@ class _SwapModelState:
     def has_offloaded_blocks(self) -> bool:
         return any(unit.location != "gpu" for unit in self.block_units)
 
+    def is_sampling(self) -> bool:
+        """ComfyUI sets ``current_patcher`` on a diffusion model while it samples; VAEs always have one."""
+        import comfy.model_base
+
+        real_model = self.real_model()
+        return isinstance(real_model, comfy.model_base.BaseModel) and real_model.current_patcher is not None
+
+    def evictable_units(self) -> list[_SwapUnit]:
+        """GPU units in eviction order. A sampling model only gives up blocks, which its hooks bring back."""
+        if self.is_sampling():
+            return [unit for unit in reversed(self.block_units) if unit.location == "gpu" and unit is not self.active_unit]
+        small = [self.resident_small_unit] if self.resident_small_unit is not None else []
+        groups = (self.lazy_units, self.pack_units, self.block_units, small)
+        return [unit for group in groups for unit in reversed(group) if unit.location == "gpu"]
+
     def remove_streaming_hooks(self) -> None:
         for unit in self.block_units:
             for handle in unit.hook_handles:
@@ -592,6 +606,10 @@ class BidirectionalSwapEngine:
     ) -> None:
         with self._lock:
             self._discarded_models.append(model_name)
+            state = state_ref()
+            if state is not None:
+                # The hooks reference the state, which would keep the weights alive until a collection.
+                state.remove_streaming_hooks()
             for mod_id in mod_ids:
                 existing = self._module_registry.get(mod_id)
                 if existing is not None and (
@@ -688,6 +706,9 @@ class BidirectionalSwapEngine:
             self._prune_dead_registry_locked()
         return alive
 
+    def _any_sampling(self) -> bool:
+        return any(state.is_sampling() for state in self._live_states())
+
     def _recompute_global_gpu_bytes(self) -> int:
         total = 0
         for state in self._live_states():
@@ -739,12 +760,14 @@ class BidirectionalSwapEngine:
         from .soya_model_memory import _release_aux_gpu_caches
 
         with self._lock:
-            if not self._discarded_models:
+            # A sampling model may still be reading the caches released here.
+            if not self._discarded_models or self._any_sampling():
                 return
             before = self._memory_snapshot(device)
             _release_aux_gpu_caches("model discard")
             gc.collect()
             torch.cuda.empty_cache()
+            self._pinned_bytes_used = sum(state.total_pinned_bytes() for state in self._live_states())
             names = ", ".join(dict.fromkeys(self._discarded_models))
             self._discarded_models.clear()
             self._log_memory_change(f"Discarded {names}; next use re-reads the model file", device, before)
@@ -837,24 +860,19 @@ class BidirectionalSwapEngine:
         except Exception:
             pass
 
-    def _external_used_bytes(self, dev: Any, total_vram: int, *, trim: bool) -> int:
+    def _external_used_bytes(self, dev: Any, total_vram: int) -> int:
         """VRAM used outside torch's pool.
 
-        On Windows the pool can grow past physical VRAM, and ``total - free - reserved`` then
-        under-reports. Keep the last reading taken while the pool still fit on the card.
+        On Windows the pool can grow past physical VRAM; free VRAM then reads 0 and
+        ``total - free - reserved`` under-reports, so fall back to the last reading with free VRAM.
         """
         import torch
 
         idx = dev.index if dev.index is not None else torch.cuda.current_device()
-        last = self._last_external_used.get(idx, 0)
-        reserved = int(torch.cuda.memory_reserved(dev))
-        if trim and reserved + last > total_vram:
-            torch.cuda.empty_cache()
-            reserved = int(torch.cuda.memory_reserved(dev))
         free_cuda, _ = torch.cuda.mem_get_info(dev)
-        external_used = max(0, total_vram - int(free_cuda) - reserved)
-        if reserved + last > total_vram:
-            return max(external_used, last)
+        external_used = max(0, total_vram - int(free_cuda) - int(torch.cuda.memory_reserved(dev)))
+        if free_cuda <= 0:
+            return max(external_used, self._last_external_used.get(idx, 0))
         self._last_external_used[idx] = external_used
         return external_used
 
@@ -892,8 +910,6 @@ class BidirectionalSwapEngine:
 
         dev = _normalize_device(device)
         total_vram = int(torch.cuda.get_device_properties(dev).total_memory)
-        external_used = self._external_used_bytes(dev, total_vram, trim=trim)
-
         if total_vram <= int(8.5 * _GIB):
             base_headroom = int(2.2 * _GIB)
         elif total_vram <= int(12.5 * _GIB):
@@ -902,8 +918,16 @@ class BidirectionalSwapEngine:
             base_headroom = int(2.8 * _GIB)
 
         extra_req = max(int(memory_required or 0), int(minimum_memory_required or 0))
-        # An explicit request already leaves slack above the base headroom, so untracked memory only adds to the base.
-        headroom = max(base_headroom + untracked_bytes, extra_req + int(model_management.extra_reserved_memory()))
+        extra_req += int(model_management.extra_reserved_memory())
+        headroom = max(base_headroom, extra_req)
+        if trim and torch.cuda.mem_get_info(dev)[0] < headroom:
+            torch.cuda.empty_cache()
+        if self._any_sampling():
+            # A load inside a sampling step: untracked memory is mostly live activations, which the base covers.
+            headroom = max(base_headroom, extra_req + untracked_bytes)
+        else:
+            headroom += untracked_bytes
+        external_used = self._external_used_bytes(dev, total_vram)
         budget = max(_MIN_WEIGHT_BUDGET_BYTES, total_vram - external_used - headroom - self._oom_backoff_bytes)
 
         vram_state = model_management.vram_state
@@ -913,17 +937,24 @@ class BidirectionalSwapEngine:
             budget = min(budget, 1024 * _MIB)
         return max(_MIN_WEIGHT_BUDGET_BYTES, budget)
 
-    def _ensure_free_cuda_for_h2d(self, device: Any, needed_bytes: int, *, margin: int = _EVICT_SYNC_MARGIN_BYTES) -> int:
-        """Trim torch's pool when VRAM is short; return the bytes still missing."""
+    def _ensure_free_cuda_for_h2d(
+        self,
+        device: Any,
+        needed_bytes: int,
+        *,
+        margin: int = _EVICT_SYNC_MARGIN_BYTES,
+        trim: bool = True,
+    ) -> int:
+        """Return the bytes still missing after finished evictions are released.
+
+        Idle pool memory counts as free because the allocator remaps it for new requests. ``trim``
+        hands it back to the driver, which syncs the whole device, so streaming skips it.
+        """
         import torch
 
         dev = _normalize_device(device)
-        free_cuda, _ = torch.cuda.mem_get_info(dev)
-        if int(free_cuda) >= needed_bytes + margin:
-            return 0
-        self._reap_all_pending(force=False)
-        free_cuda, _ = torch.cuda.mem_get_info(dev)
-        if int(free_cuda) >= needed_bytes + margin:
+        needed_bytes += margin
+        if torch.cuda.mem_get_info(dev)[0] >= needed_bytes:
             return 0
         _, d2h_stream = self._get_streams(dev)
         try:
@@ -931,14 +962,16 @@ class BidirectionalSwapEngine:
         except Exception:
             pass
         self._reap_all_pending(force=True)
-        torch.cuda.empty_cache()
-        free_cuda, _ = torch.cuda.mem_get_info(dev)
-        return max(0, needed_bytes + margin - int(free_cuda))
+        if trim:
+            torch.cuda.empty_cache()
+        total_vram = int(torch.cuda.get_device_properties(dev).total_memory)
+        used = self._external_used_bytes(dev, total_vram) + int(torch.cuda.memory_allocated(dev))
+        return max(0, needed_bytes - (total_vram - used))
 
-    def _make_room(self, device: Any, needed_bytes: int, evict_next: Any, *, margin: int = _EVICT_SYNC_MARGIN_BYTES) -> bool:
-        """Evict until ``needed_bytes`` are physically free; Windows would spill to shared memory without an OOM."""
+    def _make_room(self, device: Any, needed_bytes: int, evict_next: Any, *, trim: bool = True) -> bool:
+        """Evict until ``needed_bytes`` fit; Windows would spill to shared memory without an OOM."""
         while True:
-            missing = self._ensure_free_cuda_for_h2d(device, needed_bytes, margin=margin)
+            missing = self._ensure_free_cuda_for_h2d(device, needed_bytes, trim=trim)
             if missing <= 0:
                 return True
             evicted_any = False
@@ -1005,6 +1038,9 @@ class BidirectionalSwapEngine:
             return 0
         dev = _normalize_device(device)
         self._reap_unit_pending(unit, force=False)
+        if unit.kind == "block":
+            # The model may run again without another load, for example when it is evicted while sampling.
+            state.install_streaming_hooks(dev)
 
         if (
             allow_backup_revert
@@ -1107,7 +1143,6 @@ class BidirectionalSwapEngine:
             return 0
         dev = _normalize_device(device)
         self._reap_unit_pending(unit, force=False)
-        self._ensure_free_cuda_for_h2d(dev, unit.nbytes)
 
         h2d_stream, _ = self._get_streams(dev)
         if unit.ready_event is not None:
@@ -1263,9 +1298,9 @@ class BidirectionalSwapEngine:
             if state is not None:
                 patchers[id(state)] = loaded.model
 
-        # Least recently loaded first, including models ComfyUI no longer lists.
-        ordered_states: list[tuple[_SwapModelState, Any | None]] = []
-        for state in sorted(self._live_states(), key=lambda s: s.last_used):
+        # Least recently loaded first, including models ComfyUI no longer lists; a sampling model goes last.
+        evictable: list[tuple[_SwapModelState, _SwapUnit, Any | None]] = []
+        for state in sorted(self._live_states(), key=lambda s: (s.is_sampling(), s.last_used)):
             if id(state) in exclude_states:
                 continue
             patcher = patchers.get(id(state))
@@ -1273,20 +1308,7 @@ class BidirectionalSwapEngine:
                 patcher = state.active_patcher_ref()
             if patcher is not None and _normalize_device(patcher.load_device) != dev:
                 continue
-            ordered_states.append((state, patcher))
-
-        evictable: list[tuple[_SwapModelState, _SwapUnit, Any | None]] = []
-        for state, patcher in ordered_states:
-            # Evict lazy, then pack, then tail blocks, then resident_small.
-            for group in (
-                reversed(state.lazy_units),
-                reversed(state.pack_units),
-                reversed(state.block_units),
-                [state.resident_small_unit] if state.resident_small_unit is not None else [],
-            ):
-                for unit in group:
-                    if unit.kind != "cpu_only" and unit.location == "gpu":
-                        evictable.append((state, unit, patcher))
+            evictable.extend((state, unit, patcher) for unit in state.evictable_units())
         return evictable
 
     def _pick_streaming_victim(
@@ -1334,13 +1356,19 @@ class BidirectionalSwapEngine:
         before = self._memory_snapshot(dev)
         moved: dict[str, int] = {}
 
-        def evict_next() -> int | None:
-            if not evictable:
+        def evict_from(units: list[tuple[_SwapModelState, _SwapUnit, Any | None]]) -> int | None:
+            if not units:
                 return None
-            v_state, v_unit, v_patcher = evictable.pop(0)
+            v_state, v_unit, v_patcher = units.pop(0)
             freed = self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
             moved[v_state.model_name] = moved.get(v_state.model_name, 0) + freed
             return freed
+
+        def evict_next() -> int | None:
+            return evict_from(evictable)
+
+        def evict_next_or_own_block() -> int | None:
+            return evict_from(evictable or own_blocks)
 
         for patcher, state in active_pairs:
             self._use_counter += 1
@@ -1351,20 +1379,23 @@ class BidirectionalSwapEngine:
             self._sync_patcher_uuid(patcher, state, dev, force_patch_weights=force_patch_weights)
             self._apply_wrapper_patches(patcher, state, dev)
 
+        # Only blocks can stream, so everything else is placed first and may push blocks back to RAM.
         incoming: list[tuple[Any, _SwapModelState, _SwapUnit]] = []
         for patcher, state in active_pairs:
             if state.resident_small_unit is not None:
                 incoming.append((patcher, state, state.resident_small_unit))
-            for unit in state.block_units:
-                incoming.append((patcher, state, unit))
-            for unit in state.pack_units:
-                incoming.append((patcher, state, unit))
+            incoming.extend((patcher, state, unit) for unit in state.pack_units)
+        for patcher, state in active_pairs:
+            incoming.extend((patcher, state, unit) for unit in state.block_units)
+        own_blocks = [
+            (state, unit, patcher)
+            for patcher, state in active_pairs
+            for unit in state.evictable_units() if unit.kind == "block"
+        ]
 
         # First account for already-resident active units; evict inactive models if over budget.
-        while self._total_gpu_bytes > weight_budget and evict_next() is not None:
+        while self._total_gpu_bytes > weight_budget and evict_next_or_own_block() is not None:
             pass
-        # A fragmented pool can fill the card even when the tracked weights fit the budget.
-        self._make_room(dev, 0, evict_next, margin=_MIN_FREE_VRAM_BYTES)
 
         # Interleaved full-duplex bidirectional exchange loop.
         vram_full = False
@@ -1373,15 +1404,17 @@ class BidirectionalSwapEngine:
             if in_unit.location == "gpu":
                 self._patch_unit_if_needed(patcher, state, in_unit, dev)
                 continue
-            if vram_full and in_unit.kind == "block":
+            can_stream = in_unit.kind == "block"
+            if vram_full and can_stream:
                 continue
-            while self._total_gpu_bytes + in_unit.nbytes > weight_budget and evict_next() is not None:
+            evict = evict_next if can_stream else evict_next_or_own_block
+            while self._total_gpu_bytes + in_unit.nbytes > weight_budget and evict() is not None:
                 self._reap_all_pending(force=False)
-            if self._total_gpu_bytes + in_unit.nbytes > weight_budget:
+            if can_stream and self._total_gpu_bytes + in_unit.nbytes > weight_budget:
                 # Leave remaining units in RAM for intra-model streaming.
                 continue
-            if not self._make_room(dev, in_unit.nbytes, evict_next):
-                if in_unit.kind == "block":
+            if not self._make_room(dev, in_unit.nbytes, evict):
+                if can_stream:
                     vram_full = True
                     continue
                 unfit_bytes += in_unit.nbytes
@@ -1674,7 +1707,7 @@ class BidirectionalSwapEngine:
 
         while self._total_gpu_bytes + unit.nbytes > budget and evict_next() is not None:
             pass
-        if not self._make_room(device, unit.nbytes, evict_next) and not state.spill_warned:
+        if not self._make_room(device, unit.nbytes, evict_next, trim=False) and not state.spill_warned:
             state.spill_warned = True
             LOGGER.warning(
                 "[Soya:WorkshopVRAM] %s: no VRAM left to free for a %.1f MiB unit; it may spill to shared memory",
@@ -1776,25 +1809,17 @@ class BidirectionalSwapEngine:
             freed = 0
             before = self._memory_snapshot(dev)
             limit = None if memory_to_free is None else int(memory_to_free)
-            groups = (
-                reversed(state.lazy_units),
-                reversed(state.pack_units),
-                reversed(state.block_units),
-                [state.resident_small_unit] if state.resident_small_unit is not None else [],
-            )
-            for group in groups:
-                for unit in group:
-                    if limit is not None and freed >= limit:
-                        break
-                    if unit.kind != "cpu_only" and unit.location == "gpu":
-                        freed += self._move_unit_d2h(
-                            state,
-                            unit,
-                            dev,
-                            allow_pin=allow_pin,
-                            patcher=patcher,
-                            allow_backup_revert=allow_backup_revert,
-                        )
+            for unit in state.evictable_units():
+                if limit is not None and freed >= limit:
+                    break
+                freed += self._move_unit_d2h(
+                    state,
+                    unit,
+                    dev,
+                    allow_pin=allow_pin,
+                    patcher=patcher,
+                    allow_backup_revert=allow_backup_revert,
+                )
             self._sync_device_streams(dev)
             self._reap_all_pending(force=True)
             state.recompute_gpu_bytes()
@@ -1871,7 +1896,6 @@ class BidirectionalSwapEngine:
                 self._reap_all_pending(force=True)
                 self._reconcile_unit_locations()
                 for state in states:
-                    state.remove_streaming_hooks()
                     patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
                     dev = (
                         _normalize_device(patcher.load_device)
@@ -1919,6 +1943,7 @@ class BidirectionalSwapEngine:
                                         unit.assign_tensor(entry, moved)
                             unit.pinned_bytes = 0
                             self._pinned_bytes_used = max(0, self._pinned_bytes_used - old_pinned)
+                    state.remove_streaming_hooks()
                     self._sync_device_streams(dev)
                     state.recompute_gpu_bytes()
                     real_model = state.real_model()
