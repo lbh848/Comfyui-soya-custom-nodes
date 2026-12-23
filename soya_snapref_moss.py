@@ -2,6 +2,8 @@
 
 Adapted from 0ppxnhximxr/SnapRef-Moss-PRE1 (comfyui/ComfyUI-SnapRef-Moss),
 revision dee4f74a2f300c9e76d1fd15bc80afc63bd61bad (Apache-2.0).
+Embedded character reader adapted from 0ppxnhximxr/SnapRef-Moss-v4,
+revision 6f274820fce56ba6ab8cf9bc03b631057bd6de9f (Apache-2.0).
 See third_party/SnapRef-Moss-LICENSE.txt and third_party/SnapRef-Moss-NOTICE.txt.
 
 Supports:
@@ -11,8 +13,10 @@ Supports:
 - Multi-character and multi-panel manga regional TA read routed by MOSS layout
   character bounding boxes, with normalized overlap weights and untouched
   background/unreferenced-character tokens.
-- Both BF16 and FP8 SnapRef Moss adapter safetensors, on both BF16 and INT8
+- F32, BF16 and FP8 SnapRef Moss adapter safetensors, on both BF16 and INT8
   (ConvRot) MOSS-Image models, including Hiresfix reuse.
+- SnapRef Moss v4 through its embedded character reader only; the style and
+  multi-character branches are not loaded.
 """
 from __future__ import annotations
 
@@ -40,8 +44,8 @@ F = torch.nn.functional
 log = logging.getLogger("soya_snapref_moss")
 
 FOLDER = "snapref_moss"
-DEFAULT_ADAPTER = "snapref_moss_v1_pre1.safetensors"
-FALLBACK_ADAPTER = "snapref_moss_v1_pre1_fp8.safetensors"
+DEFAULT_ADAPTER = "snapref_moss_v4.safetensors"
+FALLBACK_ADAPTER = "snapref_moss_v4_fp8.safetensors"
 MAX_REFERENCES_PER_CHARACTER = 4
 BACKGROUNDS = ("auto", "remove", "keep")
 
@@ -501,16 +505,29 @@ class Adapter:
         check_meta(self.meta, self.name)
         self.read, self.draw, self.lam, self.role = {}, {}, None, None
         self.stored = set()
+        m = self.meta
+        self.layers, self.heads, self.dim = int(m["layers"]), int(m["heads"]), int(m["dim"])
+        self.scale = float(m["alpha"]) / float(m["rank"])
+        character_lam = None
         with safe_open(path, framework="pt") as f:
             keys = set(f.keys())
+            # v4 concatenates character and style factors (character first) and reads as style unless split.
+            character = "character_rank" in m or "character.lam" in keys
+            rank = int(m.get("character_rank", 0))
+            if character and ("character.lam" not in keys or not 0 < rank < int(m["rank"]) or self.scale != 1.0):
+                raise AdapterError(f"{self.name}: invalid embedded character weights")
             for k in sorted(keys):
-                if k.endswith(SCALE_SUFFIX) and k[:-len(SCALE_SUFFIX)] in keys:
+                if k.startswith("multi.") or (k.endswith(SCALE_SUFFIX) and k[:-len(SCALE_SUFFIX)] in keys):
                     continue
                 t = f.get_tensor(k)
                 if k.startswith(("read.", "draw.")):
                     self.stored.add(str(t.dtype).replace("torch.", ""))
                     if k + SCALE_SUFFIX in keys:
                         t = (t.float() * f.get_tensor(k + SCALE_SUFFIX).float()).to(torch.bfloat16)
+                    elif t.dtype == torch.float8_e4m3fn:
+                        raise AdapterError(f"{self.name}: missing FP8 row scale for {k}")
+                    if character:
+                        t = (t[:rank] if k.endswith(".A") else t[:, :rank]).clone()
                 if k.startswith("read."):
                     self.read[k[5:]] = t
                 elif k.startswith("draw."):
@@ -518,10 +535,14 @@ class Adapter:
                 elif k == "lam":
                     self.lam = t.float()
                 elif k == "role":
-                    self.role = t.float()
-        m = self.meta
-        self.layers, self.heads, self.dim = int(m["layers"]), int(m["heads"]), int(m["dim"])
-        self.scale = float(m["alpha"]) / float(m["rank"])
+                    # Copied like the v4 slices, so a v4 adapter keeps no view of the mapped file.
+                    self.role = t.float().clone()
+                elif k == "character.lam":
+                    character_lam = t.float().clone()
+        if character:
+            if self.lam is None or character_lam.shape != self.lam.shape:
+                raise AdapterError(f"{self.name}: character.lam does not match lam")
+            self.lam = character_lam
         self._check_tensors()
         stat = os.stat(path)
         self.token = hashlib.sha1(f"{os.path.realpath(path)}|{stat.st_mtime_ns}|{stat.st_size}".encode()).hexdigest()

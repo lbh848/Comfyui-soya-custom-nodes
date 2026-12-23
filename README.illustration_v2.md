@@ -56,7 +56,7 @@ Character-capable MOSS workflows (illustration 8-step/4-step and asset 8-step/4-
   "reference": {
     "activate": true,
     "mode": "snapref_moss",
-    "adapter": "snapref_moss_v1_pre1.safetensors",
+    "adapter": "snapref_moss_v4.safetensors",
     "pictures": [{"picture": 1, "name": "Alice", "asset": "<sha256>",
                   "source": "<sha256>", "kind": "representative"}],
     "char": "Alice", "strength": 1.0, "fidelity": 1.0,
@@ -67,6 +67,8 @@ Character-capable MOSS workflows (illustration 8-step/4-step and asset 8-step/4-
 ```
 
 The builder selects up to four pictures per character from the bot's drawing settings and the `FACE_ID_DIR` card entries (`none`, `face_only`, `face`, `representative`, or `llm`). Transparent embedded assets use their alpha channel directly as the foreground token mask; opaque assets are foreground-matted on CPU via `isnetis.onnx` (`onnxruntime`). Single-character scenes use the exact global TA attention read of SnapRef Moss (`0ppxnhximxr/SnapRef-Moss-PRE1`, Apache-2.0, vendored in `soya_snapref_moss.py`). Multi-character scenes route each character's cached reference K/V to only the image tokens inside that character's MOSS `bbox`, leaving background and unreferenced character tokens untouched.
+
+SnapRef Moss v4 (`0ppxnhximxr/SnapRef-Moss-v4`, Apache-2.0) is read through its embedded character reader; its style and multi-character branches are not loaded. PRE1 adapters still load when named in `adapter`.
 
 `SoyaMossSnapRefV2_mdsoya` sits after `SoyaMossSpatialLoraV2_mdsoya` and any workflow-configured LoRA (`SoyaMossOptionalLoraV2_mdsoya`), and before `SoyaMossSkipLayerGuidanceV2_mdsoya` / `SoyaKSamplerV2_moss_mdsoya` & `SoyaHiresfixToggleV2_moss_mdsoya`, so LoRA patch caches stay intact and Hiresfix automatically reuses the encoded reference K/V cache. `SoyaMossPromptEncodeV2_mdsoya` and `SoyaMossNegativeEncodeV2_mdsoya` perform standard Qwen3.5 text encoding.
 

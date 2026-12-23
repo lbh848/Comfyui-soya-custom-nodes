@@ -6,6 +6,11 @@ Adapted from:
   Revision: dee4f74a2f300c9e76d1fd15bc80afc63bd61bad
   License: Apache License 2.0 (see SnapRef-Moss-LICENSE.txt)
 
+  0ppxnhximxr/SnapRef-Moss-v4
+  URL: https://huggingface.co/0ppxnhximxr/SnapRef-Moss-v4
+  Revision: 6f274820fce56ba6ab8cf9bc03b631057bd6de9f
+  License: Apache License 2.0 (see SnapRef-Moss-LICENSE.txt)
+
 Background matting model:
   skytnt/anime-seg (isnetis.onnx)
   URL: https://huggingface.co/skytnt/anime-seg
@@ -15,4 +20,5 @@ SOYA modifications:
   - Embedded Base64 reference image loading from MOSS V2 JSON transport.
   - Per-character multi-reference grouping and MOSS BBox regional attention routing
     for multi-character scenes and multi-panel manga layouts.
+  - SnapRef Moss v4 files are read through their embedded character reader only.
   - Integration with SOYA model memory phases and ComfyUI model/LoRA paths.
