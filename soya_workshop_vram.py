@@ -1845,7 +1845,7 @@ class BidirectionalSwapEngine:
 
         with self._lock:
             freed = 0
-            moved: dict[str, int] = {}
+            moved_bytes: dict[str, int] = {}
             current_device = torch.device("cuda", torch.cuda.current_device())
             before = self._memory_snapshot(current_device)
             states = self._live_states()
@@ -1881,7 +1881,7 @@ class BidirectionalSwapEngine:
                                 patcher=patcher,
                                 allow_backup_revert=False,
                             )
-                            moved[state.model_name] = moved.get(state.model_name, 0) + nbytes
+                            moved_bytes[state.model_name] = moved_bytes.get(state.model_name, 0) + nbytes
                             freed += nbytes
                         # Drop any pinned CPU storage back to pageable RAM for external runtimes.
                         if unit.pinned_bytes > 0:
@@ -1928,7 +1928,7 @@ class BidirectionalSwapEngine:
                     torch.cuda.ipc_collect()
                 except Exception:
                     pass
-            self._log_moved_to_ram("Release all", moved, current_device, before)
+            self._log_moved_to_ram("Release all", moved_bytes, current_device, before)
             residual = int(torch.cuda.memory_allocated(current_device))
             if residual >= _RESIDUAL_WARN_BYTES:
                 LOGGER.warning(
