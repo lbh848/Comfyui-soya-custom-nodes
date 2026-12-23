@@ -30,6 +30,7 @@ LIVE_EVENT = "soya.local_llm.generation"
 _MAX_PREVIEW_BYTES = 64 * 1024
 _EMIT_INTERVAL_SECONDS = 0.125
 _LIVE_ROUTES_MARKER = "__soya_local_llm_live_routes__"
+_STATUS_ROUTE_MARKER = "__soya_local_llm_status_route__"
 _PREPARED_SUBDIR = ".strata-prepared"
 _PREPARED_SCHEMA_VERSION = 1
 
@@ -422,6 +423,51 @@ class LiveGenerationRegistry:
             session.request_cancel()
 
 
+def _track_free_requests(prompt_queue) -> None:
+    """Mark a free request as running from when the worker takes its flags until it asks for the next item.
+
+    ComfyUI clears the flags before it unloads, so the flags alone look finished too early.
+    """
+    original_get = prompt_queue.get
+    original_get_flags = prompt_queue.get_flags
+
+    def get(*args, **kwargs):
+        prompt_queue._soya_free_running = False
+        return original_get(*args, **kwargs)
+
+    def get_flags(reset=True):
+        with prompt_queue.mutex:
+            flags = original_get_flags(reset)
+            if reset and (flags.get("unload_models") or flags.get("free_memory")):
+                prompt_queue._soya_free_running = True
+            return flags
+
+    prompt_queue.get = get
+    prompt_queue.get_flags = get_flags
+
+
+def install_status_route() -> None:
+    """Register the read-only status route. Call at import: ComfyUI copies its route table once at startup."""
+    try:
+        from aiohttp import web
+        from server import PromptServer
+    except Exception:
+        return
+    prompt_server = getattr(PromptServer, "instance", None)
+    routes = getattr(prompt_server, "routes", None)
+    if routes is None or getattr(prompt_server, _STATUS_ROUTE_MARKER, False):
+        return
+
+    @routes.get("/soya/local_llm/status")
+    async def soya_local_llm_status(request):
+        del request
+        snapshot = await asyncio.to_thread(get_strata_manager().status_snapshot)
+        return web.json_response(snapshot)
+
+    _track_free_requests(prompt_server.prompt_queue)
+    setattr(prompt_server, _STATUS_ROUTE_MARKER, True)
+
+
 def _install_live_routes(registry: LiveGenerationRegistry, manager: "StrataRuntimeManager") -> None:
     try:
         from aiohttp import web
@@ -453,12 +499,6 @@ def _install_live_routes(registry: LiveGenerationRegistry, manager: "StrataRunti
             pass
         cancelled = registry.cancel(execution_id=execution_id, prompt_id=prompt_id)
         return web.json_response({"cancelled": cancelled}, status=200 if cancelled else 404)
-
-    @routes.get("/soya/local_llm/status")
-    async def soya_local_llm_status(request):
-        del request
-        snapshot = await asyncio.to_thread(manager.status_snapshot)
-        return web.json_response(snapshot)
 
     @routes.post("/soya/local_llm/vision/preencode")
     async def soya_local_llm_vision_preencode(request):
@@ -1021,9 +1061,10 @@ class StrataRuntimeManager:
         except Exception:
             pass
         workshop_states = 0
+        workshop_busy = False
         try:
             from . import soya_workshop_vram
-            workshop_states = int(soya_workshop_vram.live_state_count())
+            workshop_states, workshop_busy = soya_workshop_vram.live_state_count_nowait()
         except Exception:
             pass
         free_flags_pending = False
@@ -1034,7 +1075,9 @@ class StrataRuntimeManager:
             prompt_server = getattr(PromptServer, "instance", None)
             prompt_queue = getattr(prompt_server, "prompt_queue", None) if prompt_server is not None else None
             if prompt_queue is not None:
-                free_flags_pending = bool(prompt_queue.get_flags(reset=False))
+                free_flags_pending = bool(prompt_queue.get_flags(reset=False)) or getattr(
+                    prompt_queue, "_soya_free_running", False
+                )
                 running, pending = prompt_queue.get_current_queue_volatile()
                 queue_running = len(running)
                 queue_pending = len(pending)
@@ -1045,6 +1088,7 @@ class StrataRuntimeManager:
             "strata_vision_cpu_only": bool(self._vision_cpu_only),
             "comfy_loaded_models": comfy_loaded,
             "workshop_vram_live_states": workshop_states,
+            "workshop_vram_busy": workshop_busy,
             "free_flags_pending": free_flags_pending,
             "queue_running": queue_running,
             "queue_pending": queue_pending,

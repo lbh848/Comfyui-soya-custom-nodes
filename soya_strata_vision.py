@@ -9,7 +9,7 @@ import json
 import logging
 
 from .soya_gemma4_context import fit_history
-from .soya_strata_runtime import get_strata_manager
+from .soya_strata_runtime import get_strata_manager, install_status_route
 
 LOGGER = logging.getLogger(__name__)
 MAX_IMAGES = 10
@@ -218,3 +218,4 @@ class SoyaStrataVision_mdsoya:
 def register_strata_vision(class_mappings, display_name_mappings):
     class_mappings["SoyaStrataVision_mdsoya"] = SoyaStrataVision_mdsoya
     display_name_mappings["SoyaStrataVision_mdsoya"] = "Strata Qwen4 Vision (Soya)"
+    install_status_route()

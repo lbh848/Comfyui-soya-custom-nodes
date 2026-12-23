@@ -665,6 +665,15 @@ class BidirectionalSwapEngine:
         with self._lock:
             return len(self._live_states())
 
+    def live_state_count_nowait(self) -> tuple[int, bool]:
+        """Return ``(count, busy)``; while a load or release holds the lock, never report zero."""
+        if not self._lock.acquire(blocking=False):
+            return max(1, len(self._states)), True
+        try:
+            return len(self._live_states()), False
+        finally:
+            self._lock.release()
+
     def _live_states(self) -> list[_SwapModelState]:
         alive: list[_SwapModelState] = []
         kept: list[weakref.ReferenceType[_SwapModelState]] = []
@@ -2034,6 +2043,13 @@ def live_state_count() -> int:
     if not (_ENABLED and _ENGINE is not None):
         return 0
     return _ENGINE.live_state_count()
+
+
+def live_state_count_nowait() -> tuple[int, bool]:
+    """Like ``live_state_count`` but returns ``(count, busy)`` without waiting for the engine."""
+    if not (_ENABLED and _ENGINE is not None):
+        return 0, False
+    return _ENGINE.live_state_count_nowait()
 
 
 def _should_activate() -> bool:
