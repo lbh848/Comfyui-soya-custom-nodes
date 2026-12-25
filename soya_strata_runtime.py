@@ -33,6 +33,61 @@ _LIVE_ROUTES_MARKER = "__soya_local_llm_live_routes__"
 _STATUS_ROUTE_MARKER = "__soya_local_llm_status_route__"
 _PREPARED_SUBDIR = ".strata-prepared"
 _PREPARED_SCHEMA_VERSION = 1
+_DEFAULT_RESIDENT_HEADROOM_GIB = 4.0
+_PINNED_RETRY_HEADROOM_GIB = 6.0
+_PINNED_RETRY_WDDM_RESERVE_MIB = 4096
+_STARTUP_ERROR_KEYWORDS = (
+    "pinned-memory-exhausted",
+    "page-locked memory",
+    "allocation failed",
+    "failed",
+    "error",
+    "exception",
+    "died",
+    "out of memory",
+    "cuda",
+    "cannot",
+    "refused",
+)
+
+
+def _is_pinned_memory_exhausted_error(message: str) -> bool:
+    lowered = str(message or "").lower()
+    return "pinned-memory-exhausted" in lowered or "page-locked memory" in lowered
+
+
+def _format_startup_error_tail(raw_text: str, max_chars: int = 700) -> str:
+    """Place the most salient failure line first so short downstream summaries keep it."""
+    lines = [line.strip() for line in str(raw_text or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    salient_index = len(lines) - 1
+    for idx in range(len(lines) - 1, -1, -1):
+        lowered = lines[idx].lower()
+        if any(keyword in lowered for keyword in _STARTUP_ERROR_KEYWORDS):
+            salient_index = idx
+            break
+    salient = lines[salient_index]
+    if len(salient) >= max_chars:
+        return salient[:max_chars].rstrip()
+    if len(salient) >= max_chars - 40:
+        return salient
+    budget = max_chars - len(salient) - 1
+    context_lines: list[str] = []
+    used = 0
+    for idx in range(salient_index - 1, -1, -1):
+        candidate = lines[idx]
+        added = len(candidate) + (1 if context_lines else 0)
+        if used + added > budget:
+            if not context_lines and budget > 20:
+                context_lines.append(candidate[-budget:].lstrip())
+            break
+        context_lines.append(candidate)
+        used += added
+    if not context_lines:
+        return salient
+    context_lines.reverse()
+    return f"{salient}\n" + "\n".join(context_lines)
 
 
 @dataclass(frozen=True)
@@ -734,6 +789,9 @@ class StrataRuntimeManager:
         port: int,
         gpu_device: int,
         vision_device: str = "auto",
+        resident_headroom_gib: float = _DEFAULT_RESIDENT_HEADROOM_GIB,
+        wddm_shared_reserve_mib: int | None = None,
+        force_mmap_experts: bool = False,
     ) -> tuple[Path, bool]:
         """Build the Strata serve.server JSON config using Strata's own fit/WDDM rules."""
         py_exe = control_dir / "python" / ("python.exe" if os.name == "nt" else "python3")
@@ -760,6 +818,9 @@ class StrataRuntimeManager:
             "ram_gib": float(ram_gib),
             "vision_threads": _vision_threads(),
             "vision_device": _normalize_vision_device(vision_device),
+            "resident_headroom_gib": float(resident_headroom_gib),
+            "wddm_shared_reserve_mib": int(wddm_shared_reserve_mib) if wddm_shared_reserve_mib is not None else 0,
+            "force_mmap_experts": bool(force_mmap_experts),
             "log_path": str(log_path),
             "cfg_path": str(cfg_path),
         }
@@ -783,7 +844,11 @@ class StrataRuntimeManager:
             "    unified=False, backend='cuda',",
             ")",
             "args, _ = qwen4_family.raised_default_vram_reserve(args, float(p['vram_gib']))",
-            "if float(p['ram_gib']) < 44.0 and '--resident-experts' not in args:",
+            "if p.get('force_mmap_experts'):",
+            "    args = [a for a in args if a != '--resident-experts']",
+            "    if '--mmap-experts' not in args:",
+            "        args.append('--mmap-experts')",
+            "elif float(p['ram_gib']) < 44.0 and '--resident-experts' not in args:",
             "    args.append('--resident-experts')",
             "cfg = {",
             "    'exe': str(exe), 'args': args, 'cwd': p['control_dir'],",
@@ -794,11 +859,13 @@ class StrataRuntimeManager:
             "    'drafting': 'off',",
             "    'env': {",
             "        'STRATA_RAM_KEEP_GIB': str(min(4, qwen4_family.ram_keep_gib(float(p['ram_gib'])))),",
-            "        'STRATA_RESIDENT_HEADROOM_GIB': '2.5',",
+            "        'STRATA_RESIDENT_HEADROOM_GIB': f\"{float(p['resident_headroom_gib']):g}\",",
             "        'STRATA_ARENA_RAM_WAIT_S': '2',",
             "    },",
             "    **qwen4_family.effort_keys('off'),",
             "}",
+            "if int(p.get('wddm_shared_reserve_mib') or 0) > 0:",
+            "    cfg['env']['STRATA_WDDM_SHARED_RESERVE_MIB'] = str(int(p['wddm_shared_reserve_mib']))",
             "if p['mtp_rt']:",
             "    cfg['qwen4_mtp'] = p['mtp_rt']",
             "    cfg['qwen4_mtp_mode'] = 'on'",
@@ -886,6 +953,7 @@ class StrataRuntimeManager:
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                 | getattr(subprocess, "CREATE_NO_WINDOW", 0)
             )
+        log_start_offset = server_log.stat().st_size if server_log.is_file() else 0
         self._log_handle = server_log.open("ab")
         self._proc = subprocess.Popen(
             cmd,
@@ -910,10 +978,13 @@ class StrataRuntimeManager:
                 self._stop_server_locked()
                 tail = ""
                 try:
-                    tail = server_log.read_text(encoding="utf-8", errors="replace")[-1000:].strip()
+                    raw_bytes = server_log.read_bytes()
+                    attempt_bytes = raw_bytes[log_start_offset:] if len(raw_bytes) >= log_start_offset else raw_bytes
+                    tail = _format_startup_error_tail(attempt_bytes.decode("utf-8", errors="replace"))
                 except Exception:
                     pass
-                raise RuntimeError(f"Strata 서버가 시작 중 종료되었습니다 (exit {code}). {tail}")
+                detail_suffix = f": {tail}" if tail else "."
+                raise RuntimeError(f"Strata 서버가 시작 중 종료되었습니다 (exit {code}){detail_suffix}")
             if ready_file.is_file():
                 try:
                     info = json.loads(ready_file.read_text(encoding="utf-8"))
@@ -1028,27 +1099,59 @@ class StrataRuntimeManager:
                 shard1=shard1,
             )
             runtime_work = _comfy_root() / "strata" / "runtime"
-            cfg_path, vision_cpu_only = self._build_run_config_locked(
-                control_dir=control_dir,
-                engine_dir=engine_dir,
-                runtime_work=runtime_work,
-                prepared=prepared,
-                shard2=shard2,
-                mmproj=mmproj,
-                context_size=int(context_size),
-                port=int(port),
-                gpu_device=int(gpu_device),
-                vision_device=normalized_vision_device,
+            overall_deadline = time.monotonic() + float(load_timeout)
+            launch_plans = (
+                ("default", _DEFAULT_RESIDENT_HEADROOM_GIB, None, False),
+                ("conservative_pinned", _PINNED_RETRY_HEADROOM_GIB, _PINNED_RETRY_WDDM_RESERVE_MIB if os.name == "nt" else None, False),
+                ("mmap_fallback", _PINNED_RETRY_HEADROOM_GIB, _PINNED_RETRY_WDDM_RESERVE_MIB if os.name == "nt" else None, True),
             )
-            self._start_server_locked(
-                key=key,
-                control_dir=control_dir,
-                engine_dir=engine_dir,
-                cfg_path=cfg_path,
-                runtime_work=runtime_work,
-                load_timeout=load_timeout,
-                vision_cpu_only=vision_cpu_only,
-            )
+            last_error: RuntimeError | None = None
+            for index, (plan_name, headroom_gib, wddm_reserve_mib, force_mmap) in enumerate(launch_plans):
+                remaining = overall_deadline - time.monotonic()
+                if index > 0 and remaining < 15.0:
+                    assert last_error is not None
+                    raise last_error
+                cfg_path, vision_cpu_only = self._build_run_config_locked(
+                    control_dir=control_dir,
+                    engine_dir=engine_dir,
+                    runtime_work=runtime_work,
+                    prepared=prepared,
+                    shard2=shard2,
+                    mmproj=mmproj,
+                    context_size=int(context_size),
+                    port=int(port),
+                    gpu_device=int(gpu_device),
+                    vision_device=normalized_vision_device,
+                    resident_headroom_gib=headroom_gib,
+                    wddm_shared_reserve_mib=wddm_reserve_mib,
+                    force_mmap_experts=force_mmap,
+                )
+                try:
+                    self._start_server_locked(
+                        key=key,
+                        control_dir=control_dir,
+                        engine_dir=engine_dir,
+                        cfg_path=cfg_path,
+                        runtime_work=runtime_work,
+                        load_timeout=max(10.0, remaining),
+                        vision_cpu_only=vision_cpu_only,
+                    )
+                    break
+                except RuntimeError as exc:
+                    last_error = exc
+                    if (
+                        index + 1 < len(launch_plans)
+                        and _is_pinned_memory_exhausted_error(str(exc))
+                        and not _comfy_interrupted()
+                    ):
+                        next_plan = launch_plans[index + 1][0]
+                        LOGGER.warning(
+                            "[SOYA Strata] Startup plan %s hit pinned-memory exhaustion; retrying with %s",
+                            plan_name,
+                            next_plan,
+                        )
+                        continue
+                    raise
             assert self._base_url is not None
             return self._base_url, self._model_id, int(context_size)
 
