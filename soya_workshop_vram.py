@@ -1227,7 +1227,9 @@ class BidirectionalSwapEngine:
                     if bk.inplace_update:
                         comfy.utils.copy_to_param(real_model, key, bk.weight)
                     else:
-                        comfy.utils.set_attr_param(real_model, key, bk.weight)
+                        # Backups live on CPU; keep the key where its unit is so the unit never ends up mixed.
+                        current_device = _tensor_device(comfy.utils.get_attr(real_model, key))
+                        comfy.utils.set_attr_param(real_model, key, bk.weight.to(device=current_device))
                     unit = state.key_to_unit.get(key)
                     if unit is not None:
                         affected_units.add(unit.unit_id)
@@ -1385,6 +1387,8 @@ class BidirectionalSwapEngine:
             if state.resident_small_unit is not None:
                 incoming.append((patcher, state, state.resident_small_unit))
             incoming.extend((patcher, state, unit) for unit in state.pack_units)
+            # Lazy heads load on demand, but resident ones still need the new patches.
+            incoming.extend((patcher, state, unit) for unit in state.lazy_units if unit.location == "gpu")
         for patcher, state in active_pairs:
             incoming.extend((patcher, state, unit) for unit in state.block_units)
         own_blocks = [
