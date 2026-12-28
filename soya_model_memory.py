@@ -185,12 +185,25 @@ def _record_observed_peak_vram(patchers, device):
             _OBSERVED_PEAK_VRAM.popitem(last=False)
 
 
-def _unloaded_bytes(patchers, device):
-    return sum(
-        max(0, _expected_vram_bytes(patcher) - patcher.loaded_size())
-        for patcher in patchers
-        if patcher.load_device == device
-    )
+def _active_workshop_vram():
+    try:
+        from . import soya_workshop_vram
+        return soya_workshop_vram if soya_workshop_vram.is_enabled() else None
+    except Exception:
+        return None
+
+
+def _unloaded_bytes(patchers, device, workshop_vram=None):
+    total = 0
+    for patcher in patchers:
+        if patcher.load_device != device:
+            continue
+        # The workshop manager knows which weights (host embedding, lazy head) a load leaves in RAM.
+        pending = workshop_vram.pending_load_bytes(patcher) if workshop_vram is not None else None
+        if pending is None:
+            pending = max(0, _expected_vram_bytes(patcher) - patcher.loaded_size())
+        total += pending
+    return total
 
 
 def _release_aux_gpu_caches(phase, *, release_detector=False):
@@ -242,14 +255,7 @@ def _offload_models(models, device, phase, *, aimdo_enabled=True, memory_to_free
         # Complete previous work, including prefetch streams, before releasing
         # their VRAM mappings. This is a boundary, never an in-forward hook.
         torch.cuda.synchronize(device)
-        workshop_vram = None
-        if not aimdo_enabled:
-            try:
-                from . import soya_workshop_vram as _workshop_vram
-                if _workshop_vram.is_enabled():
-                    workshop_vram = _workshop_vram
-            except Exception:
-                workshop_vram = None
+        workshop_vram = None if aimdo_enabled else _active_workshop_vram()
         if aimdo_enabled:
             for model in ordered:
                 if partial and remaining <= 0:
@@ -369,11 +375,15 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
     margin = 0
     free_vram = 0
     aux_released = False
+    workshop_exchange = False
     if enabled:
         should_offload = bool(inactive)
     else:
+        workshop_vram = None if aimdo_enabled else _active_workshop_vram()
+        workshop_exchange = workshop_vram is not None and all(
+            workshop_vram.is_managed(patcher) for patcher in active)
         free_vram = model_management.get_free_memory(device)
-        active_needed = _unloaded_bytes(active, device)
+        active_needed = _unloaded_bytes(active, device, workshop_vram)
         margin = _phase_margin_bytes(phase, capacity)
         shortfall = (active_needed + margin) - free_vram
         if shortfall > 0:
@@ -389,7 +399,8 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
             free_vram = model_management.get_free_memory(device)
             shortfall = (active_needed + margin) - free_vram
         pressure = shortfall > 0
-        should_offload = pressure and bool(inactive)
+        # The workshop manager swaps unit by unit during the load, so RAM never holds the whole shortfall.
+        should_offload = pressure and bool(inactive) and not workshop_exchange
         offload_bytes = int(shortfall) if should_offload else 0
         if pressure:
             logging.info(
@@ -415,6 +426,8 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
                 aimdo_enabled=aimdo_enabled,
                 memory_to_free=None if enabled else offload_bytes,
             )
+        if pressure and workshop_exchange:
+            workshop_vram.reserve_for_next_load(margin)
         if aimdo_enabled:
             import comfy_aimdo.control as aimdo_control
 
@@ -482,6 +495,8 @@ def model_phase(model, enabled, phase, *, release_after=False, auto_guard=False)
                     memory_to_free=None if enabled else release_bytes,
                 )
     finally:
+        if pressure and workshop_exchange:
+            workshop_vram.reserve_for_next_load(0)
         # The public setter does not launch or synchronize CUDA work. Restore
         # the user's process setting even when inference raises or is cancelled.
         if aimdo_control is not None and headroom_changed:

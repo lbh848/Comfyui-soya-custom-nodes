@@ -45,6 +45,9 @@ hires.fix) still run an automatic VRAM pressure check before each CUDA phase:
   margin (up to 2.5 GiB, capped at a third of VRAM), only that shortfall is
   freed from the active DiT before the downstream `VAEDecode` runs; on GPUs
   with enough headroom left after sampling, the DiT stays fully warm in VRAM.
+- With the workshop VRAM manager (`SOYA_VRAM_MANAGER=workshop_beta`), the guard
+  does not evict models ahead of the load. The manager swaps inactive units out
+  as the active model's units come in, then keeps the phase margin free.
 
 ## Explicit sequential offloading (`workflow.sequential_offload: true`)
 

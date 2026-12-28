@@ -565,6 +565,10 @@ class BidirectionalSwapEngine:
         self._last_external_used: dict[int, int] = {}
         self._use_counter: int = 0
         self._discarded_models: list[str] = []
+        self._next_load_reserve_bytes: int = 0
+        self._dropped_patched_count: int = 0
+        self._dropped_patched_bytes: int = 0
+        self._dropped_patched_ram_before: int = 0
         self._in_hook = threading.local()
 
         total_ram = _total_system_ram()
@@ -749,6 +753,15 @@ class BidirectionalSwapEngine:
         if any(moved.values()):
             names = ", ".join(f"{name} {nbytes / _MIB:.1f} MiB" for name, nbytes in moved.items() if nbytes)
             self._log_memory_change(f"{reason}: moved {names} to RAM", device, before)
+        if self._dropped_patched_count:
+            LOGGER.info(
+                "[Soya:WorkshopVRAM] Low RAM: dropped %d patched copies (%.1f MiB) for their LoRA backups "
+                "(available RAM %.1f -> %.1f MiB)",
+                self._dropped_patched_count, self._dropped_patched_bytes / _MIB,
+                self._dropped_patched_ram_before / _MIB, (_available_system_ram() or 0) / _MIB,
+            )
+            self._dropped_patched_count = 0
+            self._dropped_patched_bytes = 0
 
     def _release_discarded_models(self, device: Any) -> None:
         """Reclaim VRAM of models ComfyUI dropped since the last load.
@@ -1050,7 +1063,15 @@ class BidirectionalSwapEngine:
         ):
             avail = _available_system_ram()
             if avail is not None and avail < _MIN_AVAILABLE_RAM_FOR_KEEP_PATCHED_BYTES:
+                patched_sizes = [
+                    entry.nbytes for entry in unit.entries
+                    if any(slot.full_key in patcher.backup for slot in entry.slots)
+                ]
                 if self._restore_unit_from_backup_to_cpu(patcher, state, unit, dev):
+                    if not self._dropped_patched_count:
+                        self._dropped_patched_ram_before = avail
+                    self._dropped_patched_count += len(patched_sizes)
+                    self._dropped_patched_bytes += sum(patched_sizes)
                     # Move any remaining non-backed tensors in the unit to CPU normally.
                     old_gpu = unit.nbytes
                     with torch.inference_mode(False), torch.no_grad():
@@ -1264,6 +1285,8 @@ class BidirectionalSwapEngine:
             mp_mod.move_weight_functions(mod, device)
 
     def _patch_unit_if_needed(self, patcher: Any, state: _SwapModelState, unit: _SwapUnit, device: Any) -> None:
+        import torch
+
         if patcher is None or unit.patched_uuid == patcher.patches_uuid:
             return
         patches = getattr(patcher, "patches", None)
@@ -1276,8 +1299,10 @@ class BidirectionalSwapEngine:
             return
         self._wait_unit_ready_for_compute(unit, device)
         self._reap_unit_pending(unit, force=True)
-        for key in target_keys:
-            patcher.patch_weight_to_device(key, device_to=device, inplace_update=False)
+        # Backups made in inference mode would be cloned, not reused, when they are restored outside it.
+        with torch.inference_mode(False), torch.no_grad():
+            for key in target_keys:
+                patcher.patch_weight_to_device(key, device_to=device, inplace_update=False)
         delta = state.refresh_unit_slots(unit)
         self._total_gpu_bytes = max(0, self._total_gpu_bytes + delta)
         real_model = state.real_model()
@@ -1426,6 +1451,11 @@ class BidirectionalSwapEngine:
             self._patch_unit_if_needed(patcher, state, in_unit, dev)
             self._reap_unit_pending(in_unit, force=False)
 
+        if self._next_load_reserve_bytes:
+            # Only inactive models make way for the phase margin; the loaded ones keep the full budget.
+            self._make_room(dev, self._next_load_reserve_bytes - _EVICT_SYNC_MARGIN_BYTES, evict_next)
+            self._next_load_reserve_bytes = 0
+
         self._sync_device_streams(dev)
         self._reap_all_pending(force=True)
         self._log_moved_to_ram(load_name, moved, dev, before)
@@ -1496,14 +1526,7 @@ class BidirectionalSwapEngine:
         cuda_models: list[Any] = []
         other_models: list[Any] = []
         for patcher in deduped:
-            load_dev = _normalize_device(getattr(patcher, "load_device", None))
-            if (
-                load_dev is not None
-                and load_dev.type == "cuda"
-                and hasattr(patcher, "model")
-                and isinstance(patcher.model, torch.nn.Module)
-                and not patcher.is_dynamic()
-            ):
+            if is_managed(patcher):
                 cuda_models.append(patcher)
             else:
                 other_models.append(patcher)
@@ -2044,6 +2067,34 @@ def on_module_exit(module: Any) -> None:
     """Public exit hook paired with ``on_module_enter``."""
     if _ENABLED and _ENGINE is not None:
         _ENGINE.on_module_exit(module)
+
+
+def is_managed(patcher: Any) -> bool:
+    """Return True when loads of ``patcher`` go through the workshop exchange."""
+    import torch
+
+    load_dev = _normalize_device(getattr(patcher, "load_device", None))
+    return (
+        load_dev is not None
+        and load_dev.type == "cuda"
+        and hasattr(patcher, "model")
+        and isinstance(patcher.model, torch.nn.Module)
+        and not patcher.is_dynamic()
+    )
+
+
+def pending_load_bytes(patcher: Any) -> int | None:
+    """Bytes the next load may bring into VRAM, or None before the first managed load."""
+    state = getattr(getattr(patcher, "model", None), "_soya_workshop_vram_state", None)
+    if not isinstance(state, _SwapModelState):
+        return None
+    return sum(unit.nbytes for unit in state.units if unit.location == "cpu" and unit.kind != "lazy")
+
+
+def reserve_for_next_load(nbytes: int) -> None:
+    """Have the next load also evict inactive models until ``nbytes`` of VRAM stay free."""
+    if _ENABLED and _ENGINE is not None:
+        _ENGINE._next_load_reserve_bytes = int(nbytes)
 
 
 def offload_models(models: list[Any], device: Any, memory_to_free: int | None = None) -> int:
