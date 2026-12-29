@@ -21,7 +21,8 @@ from PIL import Image
 from .soya_anima_tagger_runtime import RESULT_PREFIX
 
 
-_worker_lock = threading.Lock()
+# Reentrant: free_memory inside execute can sweep Soya RAM caches, which releases this worker.
+_worker_lock = threading.RLock()
 _worker = None
 _other_prompt_submissions = 0
 _tagging_nodes = {

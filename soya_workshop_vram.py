@@ -219,6 +219,9 @@ class _SwapUnit:
     pending_release: list[tuple[Any, list[Any], int]] = field(default_factory=list)
     patched_uuid: Any = None
     hook_handles: list[Any] = field(default_factory=list)
+    # True while the RAM copy is one this manager allocated, so loading the unit frees it.
+    # Weights read from the model file may stay file-mapped and free little RAM when loaded.
+    ram_owned: bool = False
 
     def current_tensor(self, entry: _TensorEntry) -> Any | None:
         slot = entry.slots[0]
@@ -569,6 +572,8 @@ class BidirectionalSwapEngine:
         self._dropped_patched_count: int = 0
         self._dropped_patched_bytes: int = 0
         self._dropped_patched_ram_before: int = 0
+        self._sweep_after_cache_reset: bool = False
+        self._swept_prompt_id: str | None = None
         self._in_hook = threading.local()
 
         total_ram = _total_system_ram()
@@ -785,6 +790,72 @@ class BidirectionalSwapEngine:
             self._discarded_models.clear()
             self._log_memory_change(f"Discarded {names}; next use re-reads the model file", device, before)
 
+    def _ensure_ram_for_offload(self, nbytes: int, *, request_free: bool = True) -> None:
+        """Keep 3 GiB of RAM available before ``nbytes`` of weights move from VRAM to RAM.
+
+        Callers run this before collecting victims, whose references would keep dropped models alive.
+        """
+        import comfy.memory_management
+        from comfy_execution.utils import get_executing_context
+        from . import soya_vram_handoff
+
+        with self._lock:
+            target = int(nbytes) + _MIN_AVAILABLE_RAM_FOR_KEEP_PATCHED_BYTES
+            avail = _available_system_ram()
+            if avail is None or avail >= target or self._any_sampling():
+                return
+            context = get_executing_context()
+            prompt_id = None if context is None else context.prompt_id
+            after_sweep = avail
+            # Sweep once per prompt; later loads in the same prompt go straight to ComfyUI's cache release.
+            if prompt_id is None or prompt_id != self._swept_prompt_id:
+                self._swept_prompt_id = prompt_id
+                swept = soya_vram_handoff.clear_soya_ram_caches()
+                gc.collect()
+                # The sweep can free whole models, such as stable_model_reuse's patched copy.
+                self._recompute_global_gpu_bytes()
+                after_sweep = _available_system_ram() or 0
+                LOGGER.info(
+                    "[Soya:WorkshopVRAM] Low RAM before moving %.1f MiB to RAM: swept %s (available RAM %.1f -> %.1f MiB)",
+                    nbytes / _MIB, ", ".join(swept) or "no caches", avail / _MIB, after_sweep / _MIB,
+                )
+                if after_sweep >= target:
+                    return
+            # ComfyUI's RAM cache drops outputs no node of the running prompt uses, oldest models first.
+            sizes = {id(state): (state.model_name, sum(unit.nbytes for unit in state.units)) for state in self._live_states()}
+            comfy.memory_management.extra_ram_release(target)
+            gc.collect()
+            live_ids = {id(state) for state in self._live_states()}
+            dropped = [entry for state_id, entry in sizes.items() if state_id not in live_ids]
+            after_drop = _available_system_ram() or 0
+            if dropped:
+                self._recompute_global_gpu_bytes()
+                LOGGER.info(
+                    "[Soya:WorkshopVRAM] Low RAM: dropped %s from ComfyUI's cache; next use re-reads the model file "
+                    "(available RAM %.1f -> %.1f MiB)",
+                    ", ".join(f"{name} {size / _MIB:.1f} MiB" for name, size in dropped),
+                    after_sweep / _MIB, after_drop / _MIB,
+                )
+            if after_drop < target and request_free:
+                # Module caches outlive ComfyUI's cache reset and would keep a patched model alive.
+                self._sweep_after_cache_reset = True
+                if _request_cache_free_after_prompt():
+                    LOGGER.info(
+                        "[Soya:WorkshopVRAM] Low RAM (%.1f MiB available): the running prompt still uses the cached "
+                        "models; ComfyUI's cache will be freed after it finishes",
+                        after_drop / _MIB,
+                    )
+
+    def sweep_after_cache_reset(self) -> None:
+        """Clear Soya RAM caches once ComfyUI's cache reset that a low-RAM offload requested has run."""
+        if not self._sweep_after_cache_reset:
+            return
+        self._sweep_after_cache_reset = False
+        from . import soya_vram_handoff
+
+        swept = soya_vram_handoff.clear_soya_ram_caches()
+        LOGGER.info("[Soya:WorkshopVRAM] ComfyUI's cache was reset for low RAM: swept %s", ", ".join(swept) or "no caches")
+
     def register_state_modules(self, state: _SwapModelState) -> None:
         state_ref = weakref.ref(state)
         self._states.append(state_ref)
@@ -889,6 +960,39 @@ class BidirectionalSwapEngine:
         self._last_external_used[idx] = external_used
         return external_used
 
+    def _untracked_bytes(self, device: Any) -> int:
+        """Torch VRAM of this process that is not a managed weight, such as SnapRef K/V."""
+        import torch
+
+        self._reap_all_pending(force=True)
+        self._reconcile_unit_locations()
+        return max(0, int(torch.cuda.memory_allocated(device)) - self._total_gpu_bytes)
+
+    def _release_unmanaged_vram(self, reason: str, device: Any) -> int:
+        """Run ComfyUI's forced cache release so node caches hooked on it drop their VRAM.
+
+        Only this process's torch memory is affected; VRAM used by other processes stays budget-only.
+        """
+        import comfy.model_management as model_management
+
+        if self._any_sampling():
+            return 0
+        before = self._untracked_bytes(device)
+        model_management.soft_empty_cache(force=True)
+        after = self._untracked_bytes(device)
+        if after < before:
+            LOGGER.info(
+                "[Soya:WorkshopVRAM] %s: released node GPU caches (untracked VRAM %.1f -> %.1f MiB)",
+                reason, before / _MIB, after / _MIB,
+            )
+        return max(0, before - after)
+
+    def release_after_sampling(self, device: Any) -> None:
+        """Release node GPU caches a finished sampling run left behind once they reach 1 GiB."""
+        with self._lock:
+            if not self._any_sampling() and self._untracked_bytes(device) >= _RESIDUAL_WARN_BYTES:
+                self._release_unmanaged_vram("Sampling finished", device)
+
     def _load_weight_budget(
         self,
         device: Any,
@@ -897,15 +1001,11 @@ class BidirectionalSwapEngine:
         minimum_memory_required: int | None = None,
     ) -> int:
         """Weight budget between forwards, charging allocated torch memory that is not a tracked weight."""
-        import torch
-
-        self._reap_all_pending(force=True)
-        self._reconcile_unit_locations()
         return self._compute_weight_budget(
             device,
             memory_required=memory_required,
             minimum_memory_required=minimum_memory_required,
-            untracked_bytes=max(0, int(torch.cuda.memory_allocated(device)) - self._total_gpu_bytes),
+            untracked_bytes=self._untracked_bytes(device),
             trim=True,
         )
 
@@ -983,10 +1083,17 @@ class BidirectionalSwapEngine:
 
     def _make_room(self, device: Any, needed_bytes: int, evict_next: Any, *, trim: bool = True) -> bool:
         """Evict until ``needed_bytes`` fit; Windows would spill to shared memory without an OOM."""
+        unmanaged_released = False
         while True:
             missing = self._ensure_free_cuda_for_h2d(device, needed_bytes, trim=trim)
             if missing <= 0:
                 return True
+            if trim and not unmanaged_released:
+                # Node caches go before managed weights. Streaming (trim=False) keeps its fast path, and
+                # the release itself is skipped while a model samples.
+                unmanaged_released = True
+                if self._release_unmanaged_vram("VRAM short", device):
+                    continue
             evicted_any = False
             while missing > 0:
                 freed = evict_next()
@@ -1141,6 +1248,7 @@ class BidirectionalSwapEngine:
         unit.pending_release.append((event, old_gpu_tensors, 0))
         unit.ready_event = event
         unit.location = "cpu"
+        unit.ram_owned = True
         unit.pinned_bytes += new_pinned
         self._pinned_bytes_used += new_pinned
         state.gpu_bytes = max(0, state.gpu_bytes - old_nbytes)
@@ -1201,6 +1309,8 @@ class BidirectionalSwapEngine:
         unit.pending_release.append((event, old_cpu_tensors, old_pinned))
         unit.ready_event = event
         unit.location = "gpu"
+        # A later return to RAM through ComfyUI's own unpatch is not one of this manager's copies.
+        unit.ram_owned = False
         state.gpu_bytes += unit.nbytes
         self._total_gpu_bytes += unit.nbytes
         real_model = state.real_model()
@@ -1378,6 +1488,19 @@ class BidirectionalSwapEngine:
     ) -> int:
         dev = _normalize_device(device)
         active_state_ids = {id(state) for _, state in active_pairs}
+        incoming = [
+            unit for _, state in active_pairs for unit in state.units
+            if unit.location == "cpu" and unit.kind != "lazy"
+        ]
+        # Only inactive models, and active blocks beyond the budget, can leave VRAM; blocks that do not fit stay in RAM.
+        inactive_gpu_bytes = self._total_gpu_bytes - sum(state.gpu_bytes for _, state in active_pairs)
+        evictable_bytes = max(inactive_gpu_bytes, self._total_gpu_bytes - weight_budget, 0)
+        needed = max(0, self._total_gpu_bytes + sum(unit.nbytes for unit in incoming) - weight_budget)
+        # Only incoming copies this manager made free their RAM as they load; file-mapped weights do not.
+        ram_growth = min(evictable_bytes, max(0, needed - sum(unit.nbytes for unit in incoming if unit.ram_owned)))
+        ram_growth = min(evictable_bytes, ram_growth + self._next_load_reserve_bytes)
+        if ram_growth:
+            self._ensure_ram_for_offload(ram_growth)
         evictable = self._collect_evictable_units(exclude_states=active_state_ids, device=dev)
         load_name = "Load " + ", ".join(state.model_name for _, state in active_pairs)
         before = self._memory_snapshot(dev)
@@ -1834,8 +1957,10 @@ class BidirectionalSwapEngine:
             return 0
         with self._lock:
             freed = 0
-            before = self._memory_snapshot(dev)
             limit = None if memory_to_free is None else int(memory_to_free)
+            if state.gpu_bytes:
+                self._ensure_ram_for_offload(state.gpu_bytes if limit is None else min(limit, state.gpu_bytes))
+            before = self._memory_snapshot(dev)
             for unit in state.evictable_units():
                 if limit is not None and freed >= limit:
                     break
@@ -1878,9 +2003,11 @@ class BidirectionalSwapEngine:
     def offload_device_units(self, device: Any, *, memory_to_free: int | None = None, allow_pin: bool = True) -> int:
         dev = _normalize_device(device)
         freed = 0
+        limit = None if memory_to_free is None else int(memory_to_free)
+        if self._total_gpu_bytes:
+            self._ensure_ram_for_offload(self._total_gpu_bytes if limit is None else min(limit, self._total_gpu_bytes))
         before = self._memory_snapshot(dev)
         moved: dict[str, int] = {}
-        limit = None if memory_to_free is None else int(memory_to_free)
         for state, unit, patcher in self._collect_evictable_units(exclude_states=set(), device=dev):
             if limit is not None and freed >= limit:
                 break
@@ -1908,6 +2035,10 @@ class BidirectionalSwapEngine:
             freed = 0
             moved_bytes: dict[str, int] = {}
             current_device = torch.device("cuda", torch.cuda.current_device())
+            self._release_unmanaged_vram("Release all", current_device)
+            if self._total_gpu_bytes:
+                # Release all also runs at the /free prompt boundary, where a requested free would land a prompt late.
+                self._ensure_ram_for_offload(self._total_gpu_bytes, request_free=False)
             before = self._memory_snapshot(current_device)
             states = self._live_states()
             if states:
@@ -2029,6 +2160,26 @@ class BidirectionalSwapEngine:
                 return result
         with torch.inference_mode(False), torch.no_grad():
             return original_unpatch(patcher, device_to=device_to, unpatch_weights=unpatch_weights)
+
+
+def _request_cache_free_after_prompt() -> bool:
+    """Ask the prompt worker to reset ComfyUI's cache after the running prompt, as ``/free`` does.
+
+    Returns False when a free is already pending.
+    """
+    from server import PromptServer
+
+    queue = PromptServer.instance.prompt_queue
+    # The mutex is reentrant; holding it keeps a concurrent /free unload_models request from being overwritten.
+    with queue.mutex:
+        flags = queue.get_flags(reset=False)
+        if flags.get("free_memory"):
+            return False
+        if "unload_models" not in flags:
+            # Dropping the cache frees the models; unloading them first would copy their VRAM into the short RAM.
+            queue.set_flag("unload_models", False)
+        queue.set_flag("free_memory", True)
+    return True
 
 
 def _prune_dead_loaded_models() -> int:
@@ -2164,6 +2315,8 @@ def install_workshop_vram_manager() -> bool:
             return False
 
         import torch
+        import comfy.model_base
+        import execution
         import comfy.model_management as model_management
         import comfy.model_patcher as model_patcher_mod
         import comfy.ops as ops_mod
@@ -2208,6 +2361,7 @@ def install_workshop_vram_manager() -> bool:
                         with engine._lock:
                             need = engine._ensure_free_cuda_for_h2d(dev, int(memory_required), margin=0)
                         if need > 0:
+                            engine._ensure_ram_for_offload(need)
                             keep_ids = {
                                 lm.model.clone_base_uuid
                                 for lm in keep
@@ -2281,6 +2435,41 @@ def install_workshop_vram_manager() -> bool:
             unpatch_model_hook._soya_workshop_vram = True
             unpatch_model_hook._orig = orig_unpatch
             model_patcher_mod.ModelPatcher.unpatch_model = unpatch_model_hook
+
+        # ModelPatcher.cleanup ends every sampling run, including failed ones.
+        orig_cleanup = model_patcher_mod.ModelPatcher.cleanup
+        if not getattr(orig_cleanup, "_soya_workshop_vram", False):
+            @wraps(orig_cleanup)
+            def cleanup_hook(self):
+                result = orig_cleanup(self)
+                dev = _normalize_device(self.load_device)
+                if isinstance(self.model, comfy.model_base.BaseModel) and dev.type == "cuda":
+                    try:
+                        engine.release_after_sampling(dev)
+                    except Exception as exc:
+                        # Runs in the sampler's finally block; never replace the sampling error.
+                        LOGGER.warning("[Soya:WorkshopVRAM] Release after sampling failed: %s", exc)
+                return result
+
+            cleanup_hook._soya_workshop_vram = True
+            cleanup_hook._orig = orig_cleanup
+            model_patcher_mod.ModelPatcher.cleanup = cleanup_hook
+
+        # The prompt worker resets the executor's cache for a free_memory flag, before the next prompt starts.
+        orig_reset = execution.PromptExecutor.reset
+        if not getattr(orig_reset, "_soya_workshop_vram", False):
+            @wraps(orig_reset)
+            def reset_hook(self):
+                orig_reset(self)
+                try:
+                    engine.sweep_after_cache_reset()
+                except Exception as exc:
+                    # The prompt worker stops on an exception from reset(); a failed sweep must not end it.
+                    LOGGER.warning("[Soya:WorkshopVRAM] RAM cache sweep after cache reset failed: %s", exc)
+
+            reset_hook._soya_workshop_vram = True
+            reset_hook._orig = orig_reset
+            execution.PromptExecutor.reset = reset_hook
 
         # 5. Universal cast_bias_weight safety net for non-hooked submodule calls
         orig_cast = ops_mod.cast_bias_weight

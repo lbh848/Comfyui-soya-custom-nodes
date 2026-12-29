@@ -183,6 +183,11 @@ def _install_comfy_model_hooks() -> None:
     ):
         wrap_device_selector(selector_name)
 
+    _install_unload_all_models_hook()
+
+
+def _install_unload_all_models_hook() -> None:
+    """Sweep Soya RAM caches after every ComfyUI unload, with or without a local LLM."""
     original_unload = getattr(model_management, "unload_all_models", None)
     if original_unload is not None and not _hook_installed(original_unload, "_soya_local_llm_handoff"):
         @wraps(original_unload)
@@ -288,3 +293,6 @@ def install_vram_handoff(service) -> None:
         return "idle"
 
     register_local_llm_handoff("llamacpp", release)
+
+
+_install_unload_all_models_hook()
