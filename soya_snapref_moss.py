@@ -71,6 +71,9 @@ ENC_KEY = "snapref_moss_encode"
 RUN_KEY = "snapref_moss_run"
 WRAPPER_KEY = "snapref_moss"
 WRAPPER_TYPE = "diffusion_model"
+PREPARE_WRAPPER_KEY = "snapref_moss_prepare"
+PREPARE_WRAPPER_TYPE = "prepare_sampling"
+_SNAPREF_WORKSPACE_MARGIN_BYTES = 256 * 1024 * 1024
 _DROP_FOR_ENCODE = (
     RUN_KEY,
     ENC_KEY,
@@ -103,6 +106,13 @@ def _warn_once(text: str) -> None:
     if text not in _warned:
         _warned.add(text)
         log.warning("[MOSS:SNAPREF] %s", text)
+
+
+def _dtype_element_size(dtype) -> int:
+    itemsize = getattr(dtype, "itemsize", None)
+    if isinstance(itemsize, int) and itemsize > 0:
+        return itemsize
+    return int(torch.empty((), dtype=dtype).element_size())
 
 
 def _truthy_env(name: str) -> bool:
@@ -623,6 +633,20 @@ class Adapter:
             self._device = d
         return d[1], d[2], d[3]
 
+    def is_on_device(self, device, dtype) -> bool:
+        d = self._device
+        return d is not None and d[0] == (str(device), dtype)
+
+    def device_nbytes(self, dtype) -> int:
+        elem = _dtype_element_size(dtype)
+        total = 0
+        for state in (self.read, self.draw):
+            for tensor in state.values():
+                total += int(tensor.numel()) * elem
+        if self.role is not None:
+            total += int(self.role.numel()) * int(self.role.element_size())
+        return total
+
     def release(self) -> None:
         self._device = None
         if self.style is not None:
@@ -944,6 +968,18 @@ class Store:
 
     def clear(self) -> None:
         self.key, self.caches = None, None
+
+    def current_nbytes(self, device) -> int:
+        if self.caches is None:
+            return 0
+        total = 0
+        for cache in self.caches.char:
+            if cache.kv.device == device:
+                total += int(cache.nbytes)
+        for cache in (self.caches.style or ()):
+            if cache.kv.device == device:
+                total += int(cache.nbytes)
+        return total
 
     def release(self) -> None:
         self.clear()
@@ -1373,6 +1409,74 @@ class Reader:
                 hook.remove()
         return caches
 
+    def _estimated_branch_vram_bytes(self, device, dtype) -> tuple[int, int, int]:
+        """Return ``(kv_and_f0_bytes, adapter_bytes, max_single_encode_extra_bytes)``."""
+        if not self.slots or self.strength == 0.0:
+            return 0, 0, 0
+        adapter = self.adapter
+        elem = _dtype_element_size(dtype)
+        kept_tokens = 0
+        max_extra_tokens = 0
+        for slot in self.slots:
+            for r in slot.refs:
+                full = int(r.latent.shape[-2]) * int(r.latent.shape[-1])
+                kept = int(r.keep.numel()) if r.keep is not None else full
+                kept_tokens += kept
+                # _encode_slots encodes one ref at a time and immediately slices r.keep.
+                max_extra_tokens = max(max_extra_tokens, max(0, full - kept))
+        bytes_per_token = int(adapter.layers) * 2 * int(adapter.dim) * elem
+        kv_bytes = kept_tokens * bytes_per_token
+        # rotate_to() clones the f-axis frequency subset into _f0 (1/8 of total K/V bytes).
+        kv_and_f0_bytes = kv_bytes + (kv_bytes // 8)
+        max_single_encode_extra_bytes = max_extra_tokens * bytes_per_token
+        adapter_bytes = 0 if adapter.is_on_device(device, dtype) else adapter.device_nbytes(dtype)
+        return kv_and_f0_bytes, adapter_bytes, max_single_encode_extra_bytes
+
+    def estimated_additional_vram_bytes(self, device, dtype) -> int:
+        kv_needed = 0
+        adapter_needed = 0
+        encode_extra = 0
+        if self.char_active:
+            branch_kv, branch_ad, branch_extra = self._estimated_branch_vram_bytes(device, dtype)
+            kv_needed += branch_kv
+            adapter_needed += branch_ad
+            encode_extra = max(encode_extra, branch_extra)
+        style_reader = self.style_reader if (self.style_reader is not None and self.style_reader.active) else None
+        if style_reader is not None:
+            branch_kv, branch_ad, branch_extra = style_reader._estimated_branch_vram_bytes(device, dtype)
+            kv_needed += branch_kv
+            adapter_needed += branch_ad
+            encode_extra = max(encode_extra, branch_extra)
+        if device is not None and getattr(device, "type", None) == "cuda":
+            kv_needed = max(0, kv_needed - STORE.current_nbytes(device))
+        total_needed = kv_needed + adapter_needed
+        if total_needed > 0:
+            total_needed += max(_SNAPREF_WORKSPACE_MARGIN_BYTES, encode_extra)
+        return total_needed
+
+    def prepare_sampling_wrapper(self, executor, model, noise_shape, conds, model_options=None, **kwargs):
+        if not self.active:
+            return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
+        device = getattr(model, "load_device", None)
+        if device is None or getattr(device, "type", None) != "cuda":
+            return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
+        try:
+            dtype = model.model.get_dtype_inference()
+        except Exception:
+            dtype = torch.bfloat16
+        extra_vram = self.estimated_additional_vram_bytes(device, dtype)
+        if extra_vram <= 0:
+            return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
+        from . import soya_workshop_vram
+
+        if soya_workshop_vram.is_enabled():
+            with soya_workshop_vram.reserve_sampling_vram(extra_vram):
+                return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
+        import comfy.model_management as mm
+
+        mm.free_memory(extra_vram + mm.minimum_inference_memory(), device)
+        return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
+
     def caches_for(self, dm, x, transformer_options=None) -> _CacheSet:
         style_reader = self.style_reader if (self.style_reader is not None and self.style_reader.active) else None
         char_active = self.char_active
@@ -1389,6 +1493,18 @@ class Reader:
         if entry is None:
             STORE.clear()
             release_all_adapters(except_token=adapter.token)
+            if x.device.type == "cuda":
+                from . import soya_workshop_vram
+
+                if soya_workshop_vram.is_enabled():
+                    needed = self.estimated_additional_vram_bytes(x.device, x.dtype)
+                    if needed > 0:
+                        soya_workshop_vram.ensure_vram_for_allocation(
+                            x.device,
+                            needed,
+                            exclude_model=self._base() if self._base is not None else None,
+                            reason="SnapRef Moss encode",
+                        )
             t0 = time.perf_counter()
             char_caches = (
                 self._encode_slots(dm, x.device, x.dtype, transformer_options, adapter, self.slots)
@@ -1558,6 +1674,9 @@ class Reader:
         # Keep outermost so reference encoding sees base model before spatial LoRA hooks.
         w = m.wrappers[WRAPPER_TYPE]
         m.wrappers[WRAPPER_TYPE] = {WRAPPER_KEY: w.pop(WRAPPER_KEY), **w}
+        if m.wrappers.get(PREPARE_WRAPPER_TYPE, {}).get(PREPARE_WRAPPER_KEY):
+            m.remove_wrappers_with_key(PREPARE_WRAPPER_TYPE, PREPARE_WRAPPER_KEY)
+        m.add_wrapper_with_key(PREPARE_WRAPPER_TYPE, PREPARE_WRAPPER_KEY, self.prepare_sampling_wrapper)
         return m
 
 

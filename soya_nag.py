@@ -25,6 +25,7 @@ import comfy.utils
 NAG_KEY = "workflow.nag"
 _ANIMA_WRAPPER_KEY = "soya_anima_nag"
 _MOSS_WRAPPER_KEY = "soya_moss_nag"
+_MOSS_PREPARE_KEY = "soya_moss_nag_prepare"
 _MOSS_STATE_KEY = "_soya_moss_nag_state"
 _MOSS_NEG_STRIP_KEYS = (
     "optimized_attention_override",
@@ -492,6 +493,32 @@ def patch_moss_nag(model, negative, *, scale: float = DEFAULT_NAG_SCALE,
 
         return nag_block
 
+    def moss_nag_prepare_sampling(executor, model, noise_shape, conds, model_options=None, **kwargs):
+        device = getattr(model, "load_device", None)
+        if device is None or getattr(device, "type", None) != "cuda":
+            return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
+        from . import soya_workshop_vram
+
+        if not soya_workshop_vram.is_enabled():
+            return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
+        try:
+            dtype = model.model.get_dtype_inference()
+        except Exception:
+            dtype = torch.bfloat16
+        elem = getattr(dtype, "itemsize", None)
+        if not isinstance(elem, int) or elem <= 0:
+            elem = int(torch.empty((), dtype=dtype).element_size())
+        active_dit = getattr(getattr(model, "model", None), "diffusion_model", dit)
+        dim = int(getattr(getattr(active_dit, "video_embedder", None), "out_features", 3072) or 3072)
+        batch = int(noise_shape[0]) if len(noise_shape) >= 1 else 1
+        height = int(noise_shape[-2]) if len(noise_shape) >= 2 else 64
+        width = int(noise_shape[-1]) if len(noise_shape) >= 2 else 64
+        nag_vram = max(256 * 1024 * 1024, batch * height * width * dim * elem * 10)
+        with soya_workshop_vram.reserve_sampling_vram(nag_vram):
+            return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
+
+    patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.PREPARE_SAMPLING, _MOSS_PREPARE_KEY)
+    patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.PREPARE_SAMPLING, _MOSS_PREPARE_KEY, moss_nag_prepare_sampling)
     patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, _MOSS_WRAPPER_KEY)
     patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, _MOSS_WRAPPER_KEY, moss_nag_diffusion_wrapper)
     for idx in range(len(layers)):

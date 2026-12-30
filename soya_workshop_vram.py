@@ -7,6 +7,7 @@ Zero hooks or CUDA streams are installed in DynamicVRAM or legacy modes.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
 import gc
@@ -38,6 +39,11 @@ _PREFETCH_EXTRA_MARGIN_BYTES = 256 * _MIB
 _EVICT_SYNC_MARGIN_BYTES = 128 * _MIB
 _MIN_PIN_TENSOR_BYTES = 64 * 1024
 _RESIDUAL_WARN_BYTES = 1 * _GIB
+_RUNTIME_INACTIVE_FREE_FLOOR_BYTES = int(1.25 * _GIB)
+_RUNTIME_INACTIVE_FREE_TARGET_BYTES = int(2.0 * _GIB)
+_RUNTIME_ACTIVE_FREE_FLOOR_BYTES = 768 * _MIB
+_RUNTIME_ACTIVE_FREE_TARGET_BYTES = int(1.5 * _GIB)
+_RUNTIME_ACTIVE_BUDGET_OVERFLOW_MIN_BYTES = 256 * _MIB
 
 _INSTALLED = False
 _ENABLED = False
@@ -259,6 +265,7 @@ class _SwapModelState:
         self.applied_patches_uuid: Any = None
         self.gpu_bytes: int = 0
         self.stream_budget: int = 0
+        self.load_memory_required: int = 0
         self.streaming_hooks_active: bool = False
         self.last_used: int = 0
         self.spill_warned: bool = False
@@ -569,12 +576,14 @@ class BidirectionalSwapEngine:
         self._use_counter: int = 0
         self._discarded_models: list[str] = []
         self._next_load_reserve_bytes: int = 0
+        self._sampling_vram_reserve_bytes: int = 0
         self._dropped_patched_count: int = 0
         self._dropped_patched_bytes: int = 0
         self._dropped_patched_ram_before: int = 0
         self._sweep_after_cache_reset: bool = False
         self._swept_prompt_id: str | None = None
         self._in_hook = threading.local()
+        self._apply_model_depth = threading.local()
 
         total_ram = _total_system_ram()
         if (
@@ -1017,6 +1026,8 @@ class BidirectionalSwapEngine:
         minimum_memory_required: int | None = None,
         untracked_bytes: int = 0,
         trim: bool = False,
+        include_sampling_reserve: bool = True,
+        persistent_untracked: bool = False,
     ) -> int:
         import torch
         import comfy.model_management as model_management
@@ -1035,11 +1046,13 @@ class BidirectionalSwapEngine:
         headroom = max(base_headroom, extra_req)
         if trim and torch.cuda.mem_get_info(dev)[0] < headroom:
             torch.cuda.empty_cache()
-        if self._any_sampling():
+        if self._any_sampling() and not persistent_untracked:
             # A load inside a sampling step: untracked memory is mostly live activations, which the base covers.
             headroom = max(base_headroom, extra_req + untracked_bytes)
         else:
             headroom += untracked_bytes
+        if include_sampling_reserve and self._sampling_vram_reserve_bytes > 0:
+            headroom += self._sampling_vram_reserve_bytes
         external_used = self._external_used_bytes(dev, total_vram)
         budget = max(_MIN_WEIGHT_BUDGET_BYTES, total_vram - external_used - headroom - self._oom_backoff_bytes)
 
@@ -1478,6 +1491,261 @@ class BidirectionalSwapEngine:
         patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
         return (state, candidates[0], patcher)
 
+    def _finalize_evicted_states_locked(
+        self,
+        affected: list[tuple[_SwapModelState, Any | None]],
+        dev: Any,
+        *,
+        trim_cache: bool = True,
+    ) -> None:
+        import torch
+
+        _, d2h_stream = self._get_streams(dev)
+        try:
+            d2h_stream.synchronize()
+        except Exception:
+            pass
+        self._reap_all_pending(force=True)
+        if trim_cache:
+            torch.cuda.empty_cache()
+        seen: set[int] = set()
+        for v_state, v_patcher in affected:
+            if id(v_state) in seen:
+                continue
+            seen.add(id(v_state))
+            v_state.recompute_gpu_bytes()
+            real_model = v_state.real_model()
+            if real_model is not None:
+                real_model.model_loaded_weight_memory = v_state.gpu_bytes
+                if v_state.gpu_bytes == 0 and v_patcher is not None:
+                    real_model.device = v_patcher.offload_device
+            if v_state.gpu_bytes == 0:
+                v_state.remove_streaming_hooks()
+            else:
+                v_state.sync_streaming_hooks(dev)
+        self._recompute_global_gpu_bytes()
+
+    def ensure_vram_for_allocation(
+        self,
+        device: Any,
+        needed_bytes: int,
+        *,
+        exclude_model: Any = None,
+        reason: str = "Allocation",
+    ) -> int:
+        import torch
+
+        needed = max(0, int(needed_bytes or 0))
+        if needed <= 0:
+            return 0
+        dev = _normalize_device(device)
+        if dev is None or dev.type != "cuda":
+            return 0
+        with self._lock:
+            self._reap_all_pending(force=False)
+            free_cuda, total_vram = torch.cuda.mem_get_info(dev)
+            free_cuda = int(free_cuda)
+            total_vram = int(total_vram)
+            floor = min(_RUNTIME_INACTIVE_FREE_FLOOR_BYTES, int(total_vram * 0.10))
+            if free_cuda >= needed + floor:
+                return 0
+            self._reap_all_pending(force=True)
+            self._reconcile_unit_locations()
+            external_used = self._external_used_bytes(dev, total_vram)
+            allocated = int(torch.cuda.memory_allocated(dev))
+            avail_effective = max(0, total_vram - external_used - allocated)
+            freed = 0
+            if avail_effective < needed + floor:
+                exclude_states: set[int] = set()
+                if exclude_model is not None:
+                    ex_state = getattr(exclude_model, "_soya_workshop_vram_state", None)
+                    if isinstance(ex_state, _SwapModelState):
+                        exclude_states.add(id(ex_state))
+                for live_state in self._live_states():
+                    if live_state.is_sampling():
+                        exclude_states.add(id(live_state))
+                shortfall = (needed + floor) - avail_effective
+                self._ensure_ram_for_offload(shortfall)
+                evictable = self._collect_evictable_units(exclude_states=exclude_states, device=dev)
+                before = self._memory_snapshot(dev)
+                moved: dict[str, int] = {}
+                affected: list[tuple[_SwapModelState, Any | None]] = []
+                for v_state, v_unit, v_patcher in evictable:
+                    if freed >= shortfall:
+                        break
+                    nbytes = self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+                    if nbytes > 0:
+                        freed += nbytes
+                        moved[v_state.model_name] = moved.get(v_state.model_name, 0) + nbytes
+                        affected.append((v_state, v_patcher))
+                if freed > 0:
+                    self._finalize_evicted_states_locked(affected, dev, trim_cache=True)
+                    self._log_moved_to_ram(reason, moved, dev, before)
+                elif int(torch.cuda.mem_get_info(dev)[0]) < needed + floor:
+                    torch.cuda.empty_cache()
+            elif int(torch.cuda.mem_get_info(dev)[0]) < needed + floor:
+                torch.cuda.empty_cache()
+            return freed
+
+    def check_runtime_vram_pressure(self, real_model: Any, *, phase: str = "step") -> int:
+        import torch
+
+        state_hint = getattr(real_model, "_soya_workshop_vram_state", None)
+        if not isinstance(state_hint, _SwapModelState):
+            return 0
+        with self._lock:
+            state = getattr(real_model, "_soya_workshop_vram_state", None)
+            if not isinstance(state, _SwapModelState):
+                return 0
+            patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
+            dev = _normalize_device(getattr(patcher, "load_device", None)) if patcher is not None else None
+            if dev is None or dev.type != "cuda":
+                return 0
+            self._reap_all_pending(force=False)
+            free_cuda, total_vram = torch.cuda.mem_get_info(dev)
+            free_cuda = int(free_cuda)
+            total_vram = int(total_vram)
+            allocated = int(torch.cuda.memory_allocated(dev))
+            untracked_now = max(0, allocated - self._total_gpu_bytes)
+            live_budget = self._compute_weight_budget(
+                dev,
+                memory_required=state.load_memory_required,
+                untracked_bytes=untracked_now,
+                trim=False,
+                include_sampling_reserve=False,
+                persistent_untracked=True,
+            )
+            budget_overflow = max(0, self._total_gpu_bytes - live_budget)
+            inactive_free_floor = min(_RUNTIME_INACTIVE_FREE_FLOOR_BYTES, int(total_vram * 0.10))
+            inactive_free_target = min(_RUNTIME_INACTIVE_FREE_TARGET_BYTES, int(total_vram * 0.15))
+            active_free_floor = min(_RUNTIME_ACTIVE_FREE_FLOOR_BYTES, int(total_vram * 0.06))
+            active_free_target = min(_RUNTIME_ACTIVE_FREE_TARGET_BYTES, int(total_vram * 0.10))
+            has_inactive_gpu = (self._total_gpu_bytes - state.gpu_bytes) > 0
+
+            if has_inactive_gpu:
+                if budget_overflow <= 0 and free_cuda >= inactive_free_floor:
+                    return 0
+            else:
+                if free_cuda >= active_free_floor:
+                    return 0
+
+            # Pressure detected: reconcile locations and recompute exact figures.
+            self._reap_all_pending(force=True)
+            self._reconcile_unit_locations()
+            free_cuda = int(torch.cuda.mem_get_info(dev)[0])
+            allocated = int(torch.cuda.memory_allocated(dev))
+            untracked_now = max(0, allocated - self._total_gpu_bytes)
+            live_budget = self._compute_weight_budget(
+                dev,
+                memory_required=state.load_memory_required,
+                untracked_bytes=untracked_now,
+                trim=False,
+                include_sampling_reserve=False,
+                persistent_untracked=True,
+            )
+            budget_overflow = max(0, self._total_gpu_bytes - live_budget)
+            has_inactive_gpu = (self._total_gpu_bytes - state.gpu_bytes) > 0
+            total_freed = 0
+
+            # Phase A: Evict inactive models first (LRU order).
+            if has_inactive_gpu and (budget_overflow > 0 or free_cuda < inactive_free_floor):
+                need = max(budget_overflow, max(0, inactive_free_target - free_cuda))
+                self._ensure_ram_for_offload(need)
+                before = self._memory_snapshot(dev)
+                evictable = self._collect_evictable_units(exclude_states={id(state)}, device=dev)
+                moved: dict[str, int] = {}
+                affected: list[tuple[_SwapModelState, Any | None]] = []
+                freed = 0
+                for v_state, v_unit, v_patcher in evictable:
+                    if freed >= need:
+                        break
+                    nbytes = self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+                    if nbytes > 0:
+                        freed += nbytes
+                        moved[v_state.model_name] = moved.get(v_state.model_name, 0) + nbytes
+                        affected.append((v_state, v_patcher))
+                if freed > 0:
+                    self._finalize_evicted_states_locked(affected, dev, trim_cache=True)
+                    if state.stream_budget > 0:
+                        state.stream_budget = max(_MIN_WEIGHT_BUDGET_BYTES, min(state.stream_budget, live_budget))
+                    self._log_moved_to_ram(f"Runtime VRAM pressure ({phase})", moved, dev, before)
+                    total_freed += freed
+
+            # Phase B: Tail-block streaming fallback only when no inactive GPU weights remain.
+            has_inactive_gpu = (self._total_gpu_bytes - state.gpu_bytes) > 0
+            if has_inactive_gpu:
+                return total_freed
+
+            pre_trim_free_cuda = int(torch.cuda.mem_get_info(dev)[0])
+            allocated = int(torch.cuda.memory_allocated(dev))
+            untracked_now = max(0, allocated - self._total_gpu_bytes)
+            live_budget = self._compute_weight_budget(
+                dev,
+                memory_required=state.load_memory_required,
+                untracked_bytes=untracked_now,
+                trim=False,
+                include_sampling_reserve=False,
+                persistent_untracked=True,
+            )
+            budget_overflow = max(0, self._total_gpu_bytes - live_budget)
+            if pre_trim_free_cuda < active_free_floor:
+                torch.cuda.empty_cache()
+                post_trim_free_cuda = int(torch.cuda.mem_get_info(dev)[0])
+                if post_trim_free_cuda < active_free_floor:
+                    active_need = max(active_free_target - post_trim_free_cuda, budget_overflow)
+                elif budget_overflow >= _RUNTIME_ACTIVE_BUDGET_OVERFLOW_MIN_BYTES:
+                    active_need = budget_overflow
+                else:
+                    active_need = 0
+                if active_need > 0:
+                    candidates = state.evictable_units()
+                    max_evict = max(0, len(candidates) - 1)
+                    if max_evict > 0:
+                        self._ensure_ram_for_offload(active_need)
+                        before_active = self._memory_snapshot(dev)
+                        moved_active: dict[str, int] = {}
+                        active_freed = 0
+                        for unit in candidates[:max_evict]:
+                            if active_freed >= active_need:
+                                break
+                            nbytes = self._move_unit_d2h(state, unit, dev, allow_pin=True, patcher=patcher)
+                            if nbytes > 0:
+                                active_freed += nbytes
+                                moved_active[state.model_name] = moved_active.get(state.model_name, 0) + nbytes
+                        if active_freed > 0:
+                            self._finalize_evicted_states_locked([(state, patcher)], dev, trim_cache=True)
+                            state.stream_budget = max(
+                                _MIN_WEIGHT_BUDGET_BYTES,
+                                min(state.stream_budget or live_budget, self._total_gpu_bytes),
+                            )
+                            self._log_moved_to_ram(
+                                f"Runtime VRAM pressure ({phase}, streaming)",
+                                moved_active,
+                                dev,
+                                before_active,
+                            )
+                            total_freed += active_freed
+            return total_freed
+
+    def handle_apply_model(self, original_apply_model, real_model: Any, *args, **kwargs):
+        depth = int(getattr(self._apply_model_depth, "value", 0))
+        if depth > 0:
+            return original_apply_model(real_model, *args, **kwargs)
+        self._apply_model_depth.value = 1
+        try:
+            try:
+                self.check_runtime_vram_pressure(real_model, phase="step-start")
+            except Exception as exc:
+                LOGGER.warning("[Soya:WorkshopVRAM] Runtime VRAM check (step-start) failed: %s", exc)
+            result = original_apply_model(real_model, *args, **kwargs)
+            try:
+                self.check_runtime_vram_pressure(real_model, phase="step-end")
+            except Exception as exc:
+                LOGGER.warning("[Soya:WorkshopVRAM] Runtime VRAM check (step-end) failed: %s", exc)
+            return result
+        finally:
+            self._apply_model_depth.value = 0
+
     def _exchange_for_models(
         self,
         active_pairs: list[tuple[Any, _SwapModelState]],
@@ -1505,6 +1773,7 @@ class BidirectionalSwapEngine:
         load_name = "Load " + ", ".join(state.model_name for _, state in active_pairs)
         before = self._memory_snapshot(dev)
         moved: dict[str, int] = {}
+        affected_evicted: dict[int, tuple[_SwapModelState, Any | None]] = {}
 
         def evict_from(units: list[tuple[_SwapModelState, _SwapUnit, Any | None]]) -> int | None:
             if not units:
@@ -1512,6 +1781,8 @@ class BidirectionalSwapEngine:
             v_state, v_unit, v_patcher = units.pop(0)
             freed = self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
             moved[v_state.model_name] = moved.get(v_state.model_name, 0) + freed
+            if freed > 0:
+                affected_evicted[id(v_state)] = (v_state, v_patcher)
             return freed
 
         def evict_next() -> int | None:
@@ -1581,6 +1852,23 @@ class BidirectionalSwapEngine:
 
         self._sync_device_streams(dev)
         self._reap_all_pending(force=True)
+        if any(moved.values()):
+            import torch
+
+            torch.cuda.empty_cache()
+            for v_state, v_patcher in affected_evicted.values():
+                if id(v_state) in active_state_ids:
+                    continue
+                v_state.recompute_gpu_bytes()
+                v_real = v_state.real_model()
+                if v_real is not None:
+                    v_real.model_loaded_weight_memory = v_state.gpu_bytes
+                    if v_state.gpu_bytes == 0 and v_patcher is not None:
+                        v_real.device = v_patcher.offload_device
+                if v_state.gpu_bytes == 0:
+                    v_state.remove_streaming_hooks()
+                else:
+                    v_state.sync_streaming_hooks(dev)
         self._log_moved_to_ram(load_name, moved, dev, before)
         if unfit_bytes:
             LOGGER.warning(
@@ -1721,6 +2009,10 @@ class BidirectionalSwapEngine:
                                 patcher.model_patches_to(dtype)
                         state = self.get_or_create_state(real_model)
                         active_pairs.append((patcher, state))
+
+                    load_req = max(int(memory_required or 0), int(minimum_memory_required or 0))
+                    for _, state in active_pairs:
+                        state.load_memory_required = load_req
 
                     with torch.cuda.device(dev):
                         budget = self._load_weight_budget(
@@ -2248,6 +2540,41 @@ def reserve_for_next_load(nbytes: int) -> None:
         _ENGINE._next_load_reserve_bytes = int(nbytes)
 
 
+@contextmanager
+def reserve_sampling_vram(nbytes: int):
+    """Stackable pre-sampling VRAM reserve consumed by WorkshopVRAM load budgets."""
+    extra = max(0, int(nbytes or 0))
+    if not (_ENABLED and _ENGINE is not None) or extra <= 0:
+        yield
+        return
+    engine = _ENGINE
+    with engine._lock:
+        engine._sampling_vram_reserve_bytes += extra
+    try:
+        yield
+    finally:
+        with engine._lock:
+            engine._sampling_vram_reserve_bytes = max(0, engine._sampling_vram_reserve_bytes - extra)
+
+
+def ensure_vram_for_allocation(
+    device: Any,
+    needed_bytes: int,
+    *,
+    exclude_model: Any = None,
+    reason: str = "Allocation",
+) -> int:
+    """Evict inactive managed GPU weights if needed before a large untracked allocation."""
+    if not (_ENABLED and _ENGINE is not None):
+        return 0
+    return _ENGINE.ensure_vram_for_allocation(
+        device,
+        needed_bytes,
+        exclude_model=exclude_model,
+        reason=reason,
+    )
+
+
 def offload_models(models: list[Any], device: Any, memory_to_free: int | None = None) -> int:
     """Offload managed models from VRAM to RAM while retaining patched weights."""
     if not (_ENABLED and _ENGINE is not None):
@@ -2454,6 +2781,17 @@ def install_workshop_vram_manager() -> bool:
             cleanup_hook._soya_workshop_vram = True
             cleanup_hook._orig = orig_cleanup
             model_patcher_mod.ModelPatcher.cleanup = cleanup_hook
+
+        # BaseModel.apply_model monitors VRAM around each diffusion step so idle models yield.
+        orig_apply_model = comfy.model_base.BaseModel.apply_model
+        if not getattr(orig_apply_model, "_soya_workshop_vram", False):
+            @wraps(orig_apply_model)
+            def apply_model_hook(self, *args, **kwargs):
+                return engine.handle_apply_model(orig_apply_model, self, *args, **kwargs)
+
+            apply_model_hook._soya_workshop_vram = True
+            apply_model_hook._orig = orig_apply_model
+            comfy.model_base.BaseModel.apply_model = apply_model_hook
 
         # The prompt worker resets the executor's cache for a free_memory flag, before the next prompt starts.
         orig_reset = execution.PromptExecutor.reset
