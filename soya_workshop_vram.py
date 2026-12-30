@@ -8,6 +8,7 @@ Zero hooks or CUDA streams are installed in DynamicVRAM or legacy modes.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass, field
 from functools import wraps
 import gc
@@ -29,12 +30,13 @@ _BLOCK_MIN_BYTES = 4 * _MIB
 _PACK_TARGET_BYTES = 128 * _MIB
 _LARGE_CPU_EMBEDDING_MIN_BYTES = 128 * _MIB
 _LARGE_LAZY_HEAD_MIN_BYTES = 128 * _MIB
-_MAX_PINNED_BYTES_CAP = 3 * _GIB
-_MAX_PINNED_RAM_FRACTION = 0.15
+_MAX_PINNED_BYTES_CAP = 1 * _GIB
+_MAX_PINNED_RAM_FRACTION = 0.05
 _MIN_AVAILABLE_RAM_FOR_PIN_BYTES = int(2.5 * _GIB)
-_MIN_AVAILABLE_RAM_FOR_KEEP_PATCHED_BYTES = 3 * _GIB
+_MIN_AVAILABLE_RAM_FOR_KEEP_PATCHED_BYTES = int(1.5 * _GIB)
 _MIN_AVAILABLE_RAM_FOR_OFFLOAD_HEADROOM_BYTES = int(1.5 * _GIB)
-_CRITICAL_RAM_RESET_FLOOR_BYTES = int(1.5 * _GIB)
+_CRITICAL_RAM_RESET_FLOOR_BYTES = 768 * _MIB
+_CRITICAL_COMMIT_HEADROOM_BYTES = 2 * _GIB
 _MIN_WEIGHT_BUDGET_BYTES = 512 * _MIB
 _OOM_BACKOFF_STEP_BYTES = 512 * _MIB
 _PREFETCH_EXTRA_MARGIN_BYTES = 256 * _MIB
@@ -45,6 +47,7 @@ _RUNTIME_INACTIVE_FREE_FLOOR_BYTES = int(1.25 * _GIB)
 _RUNTIME_INACTIVE_FREE_TARGET_BYTES = int(2.0 * _GIB)
 _RUNTIME_ACTIVE_FREE_FLOOR_BYTES = 768 * _MIB
 _RUNTIME_ACTIVE_FREE_TARGET_BYTES = int(1.5 * _GIB)
+_RUNTIME_INACTIVE_BUDGET_OVERFLOW_MIN_BYTES = 128 * _MIB
 _RUNTIME_ACTIVE_BUDGET_OVERFLOW_MIN_BYTES = 256 * _MIB
 
 _INSTALLED = False
@@ -82,6 +85,34 @@ def _total_system_ram() -> int:
         return int(psutil.virtual_memory().total)
     except Exception:
         return 0
+
+
+def _available_commit_memory() -> int | None:
+    try:
+        if os.name == "nt":
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            return int(status.ullAvailPageFile)
+        import psutil
+
+        return int(psutil.virtual_memory().available) + int(psutil.swap_memory().free)
+    except Exception:
+        return None
 
 
 def _is_quantized_tensor(tensor: Any) -> bool:
@@ -270,6 +301,7 @@ class _SwapModelState:
         self.load_memory_required: int = 0
         self.streaming_hooks_active: bool = False
         self.last_used: int = 0
+        self.last_prompt_id: str | None = None
         self.spill_warned: bool = False
         self.runtime_trim_attempted: bool = False
         self._wrapped_embeddings: list[tuple[Any, Any, bool]] = []
@@ -852,19 +884,42 @@ class BidirectionalSwapEngine:
                 )
 
     def _maybe_request_cache_free_for_low_ram(self) -> None:
-        """Schedule a post-prompt cache reset only when actual post-offload RAM is critical."""
+        """Schedule a post-prompt cache reset only on commit exhaustion or stale cross-prompt models."""
         with self._lock:
             if self._any_sampling():
                 return
             avail = _available_system_ram()
             if avail is None or avail >= _CRITICAL_RAM_RESET_FLOOR_BYTES:
                 return
+            commit_avail = _available_commit_memory()
+            commit_critical = commit_avail is not None and commit_avail < _CRITICAL_COMMIT_HEADROOM_BYTES
+            try:
+                from comfy_execution.utils import get_executing_context
+
+                context = get_executing_context()
+                prompt_id = None if context is None else context.prompt_id
+            except Exception:
+                prompt_id = None
+            has_stale_models = prompt_id is not None and any(
+                s.last_prompt_id is not None and s.last_prompt_id != prompt_id
+                for s in self._live_states()
+            )
+            if not (commit_critical or has_stale_models):
+                return
             self._sweep_after_cache_reset = True
             if _request_cache_free_after_prompt():
+                reasons = []
+                if commit_critical:
+                    reasons.append("commit headroom low")
+                if has_stale_models:
+                    reasons.append("stale models from earlier prompt")
+                commit_text = f"{commit_avail / _MIB:.1f} MiB" if commit_avail is not None else "unknown"
                 LOGGER.info(
-                    "[Soya:WorkshopVRAM] Critical RAM after offload (%.1f MiB available): "
+                    "[Soya:WorkshopVRAM] Critical RAM after offload (%.1f MiB physical, %s commit available; %s): "
                     "ComfyUI's cache will be freed after the prompt finishes",
                     avail / _MIB,
+                    commit_text,
+                    ", ".join(reasons),
                 )
 
     def sweep_after_cache_reset(self) -> None:
@@ -1221,6 +1276,7 @@ class BidirectionalSwapEngine:
                                 )
                                 unit.assign_tensor(entry, moved)
                     delta = state.refresh_unit_slots(unit)
+                    unit.ram_owned = False
                     self._total_gpu_bytes = max(0, self._total_gpu_bytes + delta)
                     if unit in state.recently_finished:
                         state.recently_finished.remove(unit)
@@ -1378,18 +1434,21 @@ class BidirectionalSwapEngine:
             if real_model is not None:
                 patcher.unpatch_hooks()
                 affected_units: set[int] = set()
+                patches = getattr(patcher, "patches", None) or {}
                 for key in list(patcher.backup.keys()):
                     bk = patcher.backup[key]
                     if bk.inplace_update:
                         comfy.utils.copy_to_param(real_model, key, bk.weight)
+                        patcher.backup.pop(key, None)
                     else:
                         # Backups live on CPU; keep the key where its unit is so the unit never ends up mixed.
                         current_device = _tensor_device(comfy.utils.get_attr(real_model, key))
                         comfy.utils.set_attr_param(real_model, key, bk.weight.to(device=current_device))
+                        if key not in patches:
+                            patcher.backup.pop(key, None)
                     unit = state.key_to_unit.get(key)
                     if unit is not None:
                         affected_units.add(unit.unit_id)
-                patcher.backup.clear()
                 for unit in state.units:
                     if unit.unit_id in affected_units:
                         state.refresh_unit_slots(unit)
@@ -1418,6 +1477,56 @@ class BidirectionalSwapEngine:
             if bias_key in patcher.weight_wrapper_patches:
                 mod.bias_function.extend(patcher.weight_wrapper_patches[bias_key])
             mp_mod.move_weight_functions(mod, device)
+
+    def _unit_needs_patch_keys(self, patcher: Any, unit: _SwapUnit) -> list[str]:
+        if patcher is None or unit.patched_uuid == patcher.patches_uuid:
+            return []
+        patches = getattr(patcher, "patches", None)
+        if not patches:
+            return []
+        return [k for k in unit.patch_keys if k in patches]
+
+    def _load_unit_h2d_and_patch(self, patcher: Any, state: _SwapModelState, unit: _SwapUnit, device: Any) -> int:
+        import torch
+
+        if unit.kind == "cpu_only" or unit.location == "gpu":
+            self._patch_unit_if_needed(patcher, state, unit, device)
+            return 0
+        target_keys = self._unit_needs_patch_keys(patcher, unit)
+        if not target_keys:
+            moved = self._move_unit_h2d(state, unit, device)
+            if patcher is not None:
+                unit.patched_uuid = patcher.patches_uuid
+            return moved
+
+        # Patch CPU weights before H2D so patcher.backup retains a zero-copy CPU/mmap reference
+        # instead of copying the unpatched model from GPU back into private RAM.
+        if unit.ready_event is not None:
+            try:
+                unit.ready_event.synchronize()
+            except Exception:
+                pass
+            unit.ready_event = None
+        self._reap_unit_pending(unit, force=True)
+        try:
+            with torch.inference_mode(False), torch.no_grad():
+                for key in target_keys:
+                    patcher.patch_weight_to_device(key, device_to=device, inplace_update=False)
+        except Exception:
+            state.refresh_unit_slots(unit)
+            self._recompute_global_gpu_bytes()
+            raise
+
+        # Keep unit.location == "cpu" until _move_unit_h2d moves remaining unpatched entries
+        # (norms/biases); entries already placed on device by patch_weight_to_device are skipped.
+        moved = self._move_unit_h2d(state, unit, device)
+        delta = state.refresh_unit_slots(unit)
+        self._total_gpu_bytes = max(0, self._total_gpu_bytes + delta)
+        real_model = state.real_model()
+        if real_model is not None:
+            real_model.model_loaded_weight_memory = state.gpu_bytes
+        unit.patched_uuid = patcher.patches_uuid
+        return moved
 
     def _patch_unit_if_needed(self, patcher: Any, state: _SwapModelState, unit: _SwapUnit, device: Any) -> None:
         import torch
@@ -1597,7 +1706,7 @@ class BidirectionalSwapEngine:
                 for v_state, v_unit, v_patcher in evictable:
                     if freed >= shortfall:
                         break
-                    nbytes = self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+                    nbytes = self._move_unit_d2h(v_state, v_unit, dev, allow_pin=False, patcher=v_patcher)
                     if nbytes > 0:
                         freed += nbytes
                         moved[v_state.model_name] = moved.get(v_state.model_name, 0) + nbytes
@@ -1647,7 +1756,7 @@ class BidirectionalSwapEngine:
             has_inactive_gpu = self._inactive_gpu_bytes_on_device(state, dev) > 0
 
             if has_inactive_gpu:
-                if budget_overflow <= 0 and free_cuda >= inactive_free_floor:
+                if budget_overflow < _RUNTIME_INACTIVE_BUDGET_OVERFLOW_MIN_BYTES and free_cuda >= inactive_free_floor:
                     return 0
             else:
                 phase_b_floor = (active_free_floor // 2) if state.runtime_trim_attempted else active_free_floor
@@ -1673,7 +1782,10 @@ class BidirectionalSwapEngine:
             total_freed = 0
 
             # Phase A: Evict inactive models first (LRU order).
-            if has_inactive_gpu and (budget_overflow > 0 or free_cuda < inactive_free_floor):
+            if has_inactive_gpu and (
+                budget_overflow >= _RUNTIME_INACTIVE_BUDGET_OVERFLOW_MIN_BYTES
+                or free_cuda < inactive_free_floor
+            ):
                 need = max(budget_overflow, max(0, inactive_free_target - free_cuda))
                 before = self._memory_snapshot(dev)
                 evictable = self._collect_evictable_units(exclude_states={id(state)}, device=dev)
@@ -1683,7 +1795,7 @@ class BidirectionalSwapEngine:
                 for v_state, v_unit, v_patcher in evictable:
                     if freed >= need:
                         break
-                    nbytes = self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+                    nbytes = self._move_unit_d2h(v_state, v_unit, dev, allow_pin=False, patcher=v_patcher)
                     if nbytes > 0:
                         freed += nbytes
                         moved[v_state.model_name] = moved.get(v_state.model_name, 0) + nbytes
@@ -1805,7 +1917,7 @@ class BidirectionalSwapEngine:
             if not units:
                 return None
             v_state, v_unit, v_patcher = units.pop(0)
-            freed = self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+            freed = self._move_unit_d2h(v_state, v_unit, dev, allow_pin=False, patcher=v_patcher)
             moved[v_state.model_name] = moved.get(v_state.model_name, 0) + freed
             if freed > 0:
                 affected_evicted[id(v_state)] = (v_state, v_patcher)
@@ -1817,9 +1929,19 @@ class BidirectionalSwapEngine:
         def evict_next_or_own_block() -> int | None:
             return evict_from(evictable or own_blocks)
 
+        try:
+            from comfy_execution.utils import get_executing_context
+
+            context = get_executing_context()
+            prompt_id = None if context is None else context.prompt_id
+        except Exception:
+            prompt_id = None
+
         for patcher, state in active_pairs:
             self._use_counter += 1
             state.last_used = self._use_counter
+            if prompt_id is not None:
+                state.last_prompt_id = prompt_id
             state.spill_warned = False
             state.runtime_trim_attempted = False
             state.active_patcher_ref = weakref.ref(patcher)
@@ -1868,8 +1990,7 @@ class BidirectionalSwapEngine:
                     vram_full = True
                     continue
                 unfit_bytes += in_unit.nbytes
-            self._move_unit_h2d(state, in_unit, dev)
-            self._patch_unit_if_needed(patcher, state, in_unit, dev)
+            self._load_unit_h2d_and_patch(patcher, state, in_unit, dev)
             self._reap_unit_pending(in_unit, force=False)
 
         if self._next_load_reserve_bytes:
@@ -2140,13 +2261,13 @@ class BidirectionalSwapEngine:
                 except ValueError:
                     return
                 next_unit = blocks[(idx + 1) % len(blocks)]
-                if next_unit.location == "cpu" and next_unit is not unit:
+                if next_unit.location == "cpu" and next_unit is not unit and not self._unit_needs_patch_keys(patcher, next_unit):
                     exclude = {unit.unit_id, next_unit.unit_id}
                     if self._total_gpu_bytes + next_unit.nbytes > budget:
                         victim = self._pick_streaming_victim(state, exclude_units=exclude, device=dev)
                         if victim is not None:
                             v_state, v_unit, v_patcher = victim
-                            self._move_unit_d2h(v_state, v_unit, dev, allow_pin=True, patcher=v_patcher)
+                            self._move_unit_d2h(v_state, v_unit, dev, allow_pin=(v_state is state), patcher=v_patcher)
                     if self._total_gpu_bytes + next_unit.nbytes <= budget:
                         free_cuda, _ = torch.cuda.mem_get_info(dev)
                         if int(free_cuda) >= next_unit.nbytes + _PREFETCH_EXTRA_MARGIN_BYTES:
@@ -2174,7 +2295,7 @@ class BidirectionalSwapEngine:
             if victim is None:
                 return None
             v_state, v_unit, v_patcher = victim
-            return self._move_unit_d2h(v_state, v_unit, device, allow_pin=True, patcher=v_patcher)
+            return self._move_unit_d2h(v_state, v_unit, device, allow_pin=(v_state is state), patcher=v_patcher)
 
         while self._total_gpu_bytes + unit.nbytes > budget and evict_next() is not None:
             pass
@@ -2184,7 +2305,7 @@ class BidirectionalSwapEngine:
                 "[Soya:WorkshopVRAM] %s: no VRAM left to free for a %.1f MiB unit; it may spill to shared memory",
                 state.model_name, unit.nbytes / _MIB,
             )
-        self._move_unit_h2d(state, unit, device)
+        self._load_unit_h2d_and_patch(patcher, state, unit, device)
 
     def on_block_exit(self, state: _SwapModelState, unit: _SwapUnit) -> None:
         with self._lock:
@@ -2261,7 +2382,7 @@ class BidirectionalSwapEngine:
         device_to: Any,
         memory_to_free: int | None = None,
         *,
-        allow_pin: bool = True,
+        allow_pin: bool = False,
         allow_backup_revert: bool = True,
     ) -> int:
         del device_to
@@ -2322,7 +2443,7 @@ class BidirectionalSwapEngine:
                 remaining -= freed
         return total_freed
 
-    def offload_device_units(self, device: Any, *, memory_to_free: int | None = None, allow_pin: bool = True) -> int:
+    def offload_device_units(self, device: Any, *, memory_to_free: int | None = None, allow_pin: bool = False) -> int:
         dev = _normalize_device(device)
         freed = 0
         limit = None if memory_to_free is None else int(memory_to_free)
