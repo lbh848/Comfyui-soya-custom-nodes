@@ -8,12 +8,12 @@ Zero hooks or CUDA streams are installed in DynamicVRAM or legacy modes.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import ctypes
 from dataclasses import dataclass, field
 from functools import wraps
 import gc
 import logging
 import os
+import sys
 import threading
 import weakref
 from typing import Any
@@ -36,7 +36,8 @@ _MIN_AVAILABLE_RAM_FOR_PIN_BYTES = int(2.5 * _GIB)
 _MIN_AVAILABLE_RAM_FOR_KEEP_PATCHED_BYTES = int(1.5 * _GIB)
 _MIN_AVAILABLE_RAM_FOR_OFFLOAD_HEADROOM_BYTES = int(1.5 * _GIB)
 _CRITICAL_RAM_RESET_FLOOR_BYTES = 768 * _MIB
-_CRITICAL_COMMIT_HEADROOM_BYTES = 2 * _GIB
+_CRITICAL_RAM_EVICT_HEADROOM_BYTES = 768 * _MIB
+_TINY_MODEL_EVICT_DEFER_BYTES = 256 * _MIB
 _MIN_WEIGHT_BUDGET_BYTES = 512 * _MIB
 _OOM_BACKOFF_STEP_BYTES = 512 * _MIB
 _PREFETCH_EXTRA_MARGIN_BYTES = 256 * _MIB
@@ -87,32 +88,95 @@ def _total_system_ram() -> int:
         return 0
 
 
-def _available_commit_memory() -> int | None:
+def _get_ram_pressure_cache() -> Any | None:
     try:
-        if os.name == "nt":
-            class _MemoryStatusEx(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
+        import comfy.memory_management
 
-            status = _MemoryStatusEx()
-            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
-            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-                return None
-            return int(status.ullAvailPageFile)
-        import psutil
-
-        return int(psutil.virtual_memory().available) + int(psutil.swap_memory().free)
+        cb = getattr(comfy.memory_management, "extra_ram_release_callback", None)
+        owner = getattr(cb, "__self__", None)
+        if owner is not None and isinstance(getattr(owner, "cache", None), dict):
+            return owner
     except Exception:
-        return None
+        pass
+    return None
+
+
+def _references_real_models(
+    value: Any,
+    target_real_model_ids: set[int],
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> bool:
+    if _depth == 0 and _seen is None and __package__:
+        mod = sys.modules.get(f"{__package__}.soya_illustration_json_v2")
+        helper = getattr(mod, "value_references_real_models", None) if mod is not None else None
+        if callable(helper):
+            return bool(helper(value, target_real_model_ids))
+    if not target_real_model_ids or value is None or _depth > 6:
+        return False
+    obj_id = id(value)
+    if obj_id in target_real_model_ids:
+        return True
+    if _seen is None:
+        _seen = set()
+    if obj_id in _seen:
+        return False
+    _seen.add(obj_id)
+    for attr in ("model", "cond_stage_model", "first_stage_model"):
+        try:
+            ref = getattr(value, attr, None)
+        except Exception:
+            ref = None
+        if ref is not None and id(ref) in target_real_model_ids:
+            return True
+    try:
+        patcher = getattr(value, "patcher", None)
+    except Exception:
+        patcher = None
+    if patcher is not None:
+        if id(patcher) in target_real_model_ids:
+            return True
+        try:
+            patcher_model = getattr(patcher, "model", None)
+        except Exception:
+            patcher_model = None
+        if patcher_model is not None and id(patcher_model) in target_real_model_ids:
+            return True
+    try:
+        comp = getattr(value, "component", None)
+    except Exception:
+        comp = None
+    if comp is not None and comp is not value:
+        if _references_real_models(comp, target_real_model_ids, _depth=_depth + 1, _seen=_seen):
+            return True
+    if isinstance(value, dict):
+        return any(
+            _references_real_models(item, target_real_model_ids, _depth=_depth + 1, _seen=_seen)
+            for item in value.values()
+        )
+    if isinstance(value, (tuple, list, set, frozenset)):
+        return any(
+            _references_real_models(item, target_real_model_ids, _depth=_depth + 1, _seen=_seen)
+            for item in value
+        )
+    try:
+        outputs = getattr(value, "outputs", None)
+    except Exception:
+        outputs = None
+    if outputs is not None and outputs is not value:
+        return _references_real_models(outputs, target_real_model_ids, _depth=_depth + 1, _seen=_seen)
+    return False
+
+
+def _clear_resolved_caches_for_models(target_real_model_ids: set[int]) -> int:
+    if not target_real_model_ids or not __package__:
+        return 0
+    mod = sys.modules.get(f"{__package__}.soya_illustration_json_v2")
+    helper = getattr(mod, "clear_resolved_caches_for_models", None) if mod is not None else None
+    if callable(helper):
+        return int(helper(target_real_model_ids))
+    return 0
 
 
 def _is_quantized_tensor(tensor: Any) -> bool:
@@ -615,7 +679,6 @@ class BidirectionalSwapEngine:
         self._dropped_patched_count: int = 0
         self._dropped_patched_bytes: int = 0
         self._dropped_patched_ram_before: int = 0
-        self._sweep_after_cache_reset: bool = False
         self._swept_prompt_id: str | None = None
         self._in_hook = threading.local()
         self._apply_model_depth = threading.local()
@@ -834,12 +897,175 @@ class BidirectionalSwapEngine:
             self._discarded_models.clear()
             self._log_memory_change(f"Discarded {names}; next use re-reads the model file", device, before)
 
-    def _ensure_ram_for_offload(self, nbytes: int, *, request_free: bool = True) -> None:
-        """Reclaim stale caches and unused cached models before ``nbytes`` moves from VRAM to RAM.
+    def _active_prompt_real_model_ids(self, ram_cache: Any, prompt_id: str | None) -> set[int]:
+        live_ids: set[int] = set()
+        for state in self._live_states():
+            rm = state.real_model()
+            if rm is not None:
+                live_ids.add(id(rm))
+        if not live_ids:
+            return set()
+        if ram_cache is not None:
+            gen = getattr(ram_cache, "generation", None)
+            used_gen = getattr(ram_cache, "used_generation", None) or {}
+            active_ids: set[int] = set()
+            for key, entry in list(ram_cache.cache.items()):
+                if used_gen.get(key) != gen:
+                    continue
+                outputs = getattr(entry, "outputs", None)
+                remaining = live_ids - active_ids
+                for mid in remaining:
+                    if _references_real_models(outputs, {mid}):
+                        active_ids.add(mid)
+                if len(active_ids) == len(live_ids):
+                    break
+            return active_ids
+        return {
+            id(rm)
+            for state in self._live_states()
+            if prompt_id is not None and state.last_prompt_id == prompt_id and (rm := state.real_model()) is not None
+        }
 
-        Does not speculatively reset the active prompt's cache before the swap happens; callers
-        check post-offload available RAM via ``_maybe_request_cache_free_for_low_ram``.
-        """
+    def _evict_single_model_from_ram_locked(
+        self,
+        state_ref: weakref.ReferenceType[_SwapModelState],
+        ram_cache: Any,
+    ) -> tuple[bool, str, int]:
+        """Drop one model's cache references and collect it only if nothing active still holds it."""
+        state = state_ref()
+        if state is None:
+            return False, "", 0
+        real_model = state.real_model()
+        if real_model is None:
+            return False, "", 0
+        target_id = id(real_model)
+        model_name = state.model_name
+        ram_bytes = state.total_cpu_bytes()
+        real_ref = weakref.ref(real_model)
+        # Drop strong references before gc.collect(); unit.modules can include real_model itself.
+        del real_model, state
+
+        _clear_resolved_caches_for_models({target_id})
+        if ram_cache is not None:
+            gen = getattr(ram_cache, "generation", None)
+            used_gen = getattr(ram_cache, "used_generation", None)
+            timestamps = getattr(ram_cache, "timestamps", None)
+            children = getattr(ram_cache, "children", None)
+            entry = None
+            for key, entry in list(ram_cache.cache.items()):
+                if _references_real_models(getattr(entry, "outputs", None), {target_id}):
+                    if isinstance(used_gen, dict) and used_gen.get(key) == gen:
+                        ram_cache.active_evictions = True
+                    ram_cache.cache.pop(key, None)
+                    if isinstance(used_gen, dict):
+                        used_gen.pop(key, None)
+                    if isinstance(timestamps, dict):
+                        timestamps.pop(key, None)
+                    if isinstance(children, dict):
+                        children.pop(key, None)
+            entry = None
+
+        gc.collect()
+        if real_ref() is None:
+            try:
+                self._discarded_models.remove(model_name)
+            except ValueError:
+                pass
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            _prune_dead_loaded_models()
+            self._pinned_bytes_used = sum(s.total_pinned_bytes() for s in self._live_states())
+            self._recompute_global_gpu_bytes()
+            return True, model_name, ram_bytes
+        return False, model_name, 0
+
+    def _evict_oldest_ram_models_locked(
+        self,
+        target_avail: int,
+        *,
+        exclude_states: set[int] | None = None,
+        allow_active_prompt: bool = False,
+        active_trigger_avail: int | None = None,
+    ) -> list[tuple[str, int]]:
+        """Evict oldest RAM-holding models one by one without resetting the entire cache or VRAM-only models."""
+        if self._any_sampling():
+            return []
+        avail = _available_system_ram()
+        if avail is None or avail >= target_avail:
+            return []
+        ram_cache = _get_ram_pressure_cache()
+        try:
+            from comfy_execution.utils import get_executing_context
+
+            context = get_executing_context()
+            prompt_id = None if context is None else context.prompt_id
+        except Exception:
+            prompt_id = None
+        excluded = set(exclude_states or ())
+        active_ids = self._active_prompt_real_model_ids(ram_cache, prompt_id)
+
+        stale_entries: list[tuple[tuple[Any, ...], weakref.ReferenceType[_SwapModelState]]] = []
+        active_entries: list[tuple[tuple[Any, ...], weakref.ReferenceType[_SwapModelState]]] = []
+        for s in self._live_states():
+            if id(s) in excluded or s.is_sampling():
+                continue
+            ram_bytes = s.total_cpu_bytes()
+            if ram_bytes <= 0:
+                continue
+            rm = s.real_model()
+            if rm is None:
+                continue
+            if id(rm) not in active_ids:
+                stale_entries.append(((s.gpu_bytes > 0, s.last_used), weakref.ref(s)))
+            else:
+                active_entries.append(
+                    ((s.gpu_bytes > 0, ram_bytes < _TINY_MODEL_EVICT_DEFER_BYTES, s.last_used), weakref.ref(s))
+                )
+        s = None
+        rm = None
+        stale_entries.sort(key=lambda item: item[0])
+        active_entries.sort(key=lambda item: item[0])
+
+        before_ram = avail
+        evicted: list[tuple[str, int]] = []
+        for _, s_ref in stale_entries:
+            if (_available_system_ram() or 0) >= target_avail:
+                break
+            ok, name, ram_bytes = self._evict_single_model_from_ram_locked(s_ref, ram_cache)
+            if ok:
+                evicted.append((name, ram_bytes))
+
+        if allow_active_prompt:
+            trigger = target_avail if active_trigger_avail is None else active_trigger_avail
+            if (_available_system_ram() or 0) < trigger:
+                for _, s_ref in active_entries:
+                    if (_available_system_ram() or 0) >= target_avail:
+                        break
+                    ok, name, ram_bytes = self._evict_single_model_from_ram_locked(s_ref, ram_cache)
+                    if ok:
+                        evicted.append((name, ram_bytes))
+
+        if evicted:
+            after_ram = _available_system_ram() or 0
+            LOGGER.info(
+                "[Soya:WorkshopVRAM] Low RAM: evicted oldest RAM model(s) %s; next use re-reads the model file "
+                "(available RAM %.1f -> %.1f MiB)",
+                ", ".join(f"{name} {size / _MIB:.1f} MiB" for name, size in evicted),
+                before_ram / _MIB,
+                after_ram / _MIB,
+            )
+        return evicted
+
+    def _ensure_ram_for_offload(
+        self,
+        nbytes: int,
+        *,
+        request_free: bool = True,
+        exclude_states: set[int] | None = None,
+    ) -> None:
+        """Reclaim stale caches and evict oldest RAM-holding models before ``nbytes`` moves to RAM."""
         del request_free
         import comfy.memory_management
         from comfy_execution.utils import get_executing_context
@@ -882,55 +1108,27 @@ class BidirectionalSwapEngine:
                     ", ".join(f"{name} {size / _MIB:.1f} MiB" for name, size in dropped),
                     after_sweep / _MIB, after_drop / _MIB,
                 )
+            if after_drop < target:
+                self._evict_oldest_ram_models_locked(
+                    target,
+                    exclude_states=exclude_states,
+                    allow_active_prompt=True,
+                    active_trigger_avail=int(nbytes) + _CRITICAL_RAM_EVICT_HEADROOM_BYTES,
+                )
 
-    def _maybe_request_cache_free_for_low_ram(self) -> None:
-        """Schedule a post-prompt cache reset only on commit exhaustion or stale cross-prompt models."""
+    def _evict_ram_models_if_critical(self, *, exclude_states: set[int] | None = None) -> None:
+        """Evict oldest RAM-holding models individually when post-offload RAM falls below critical floor."""
         with self._lock:
             if self._any_sampling():
                 return
             avail = _available_system_ram()
             if avail is None or avail >= _CRITICAL_RAM_RESET_FLOOR_BYTES:
                 return
-            commit_avail = _available_commit_memory()
-            commit_critical = commit_avail is not None and commit_avail < _CRITICAL_COMMIT_HEADROOM_BYTES
-            try:
-                from comfy_execution.utils import get_executing_context
-
-                context = get_executing_context()
-                prompt_id = None if context is None else context.prompt_id
-            except Exception:
-                prompt_id = None
-            has_stale_models = prompt_id is not None and any(
-                s.last_prompt_id is not None and s.last_prompt_id != prompt_id
-                for s in self._live_states()
+            self._evict_oldest_ram_models_locked(
+                _MIN_AVAILABLE_RAM_FOR_OFFLOAD_HEADROOM_BYTES,
+                exclude_states=exclude_states,
+                allow_active_prompt=True,
             )
-            if not (commit_critical or has_stale_models):
-                return
-            self._sweep_after_cache_reset = True
-            if _request_cache_free_after_prompt():
-                reasons = []
-                if commit_critical:
-                    reasons.append("commit headroom low")
-                if has_stale_models:
-                    reasons.append("stale models from earlier prompt")
-                commit_text = f"{commit_avail / _MIB:.1f} MiB" if commit_avail is not None else "unknown"
-                LOGGER.info(
-                    "[Soya:WorkshopVRAM] Critical RAM after offload (%.1f MiB physical, %s commit available; %s): "
-                    "ComfyUI's cache will be freed after the prompt finishes",
-                    avail / _MIB,
-                    commit_text,
-                    ", ".join(reasons),
-                )
-
-    def sweep_after_cache_reset(self) -> None:
-        """Clear Soya RAM caches once ComfyUI's cache reset that a low-RAM offload requested has run."""
-        if not self._sweep_after_cache_reset:
-            return
-        self._sweep_after_cache_reset = False
-        from . import soya_vram_handoff
-
-        swept = soya_vram_handoff.clear_soya_ram_caches()
-        LOGGER.info("[Soya:WorkshopVRAM] ComfyUI's cache was reset for low RAM: swept %s", ", ".join(swept) or "no caches")
 
     def register_state_modules(self, state: _SwapModelState) -> None:
         state_ref = weakref.ref(state)
@@ -1698,7 +1896,7 @@ class BidirectionalSwapEngine:
                         exclude_states.add(id(live_state))
                 shortfall = (needed + floor) - avail_effective
                 if not self._any_sampling():
-                    self._ensure_ram_for_offload(shortfall)
+                    self._ensure_ram_for_offload(shortfall, exclude_states=exclude_states)
                 evictable = self._collect_evictable_units(exclude_states=exclude_states, device=dev)
                 before = self._memory_snapshot(dev)
                 moved: dict[str, int] = {}
@@ -1906,7 +2104,7 @@ class BidirectionalSwapEngine:
         ram_growth = min(evictable_bytes, max(0, needed - sum(unit.nbytes for unit in incoming if unit.ram_owned)))
         ram_growth = min(evictable_bytes, ram_growth + self._next_load_reserve_bytes)
         if ram_growth:
-            self._ensure_ram_for_offload(ram_growth)
+            self._ensure_ram_for_offload(ram_growth, exclude_states=active_state_ids)
         evictable = self._collect_evictable_units(exclude_states=active_state_ids, device=dev)
         load_name = "Load " + ", ".join(state.model_name for _, state in active_pairs)
         before = self._memory_snapshot(dev)
@@ -2019,7 +2217,7 @@ class BidirectionalSwapEngine:
                     v_state.sync_streaming_hooks(dev)
         self._log_moved_to_ram(load_name, moved, dev, before)
         if any(moved.values()):
-            self._maybe_request_cache_free_for_low_ram()
+            self._evict_ram_models_if_critical(exclude_states=active_state_ids)
         if unfit_bytes:
             LOGGER.warning(
                 "[Soya:WorkshopVRAM] %s: %.1f MiB cannot stream and no VRAM is left to free; it may spill to shared memory",
@@ -2427,7 +2625,7 @@ class BidirectionalSwapEngine:
             if freed:
                 torch.cuda.empty_cache()
                 self._log_moved_to_ram("Offload", {state.model_name: freed}, dev, before)
-                self._maybe_request_cache_free_for_low_ram()
+                self._evict_ram_models_if_critical()
             return freed
 
     def offload_models(self, models: list[Any], device: Any, memory_to_free: int | None = None) -> int:
@@ -2461,7 +2659,7 @@ class BidirectionalSwapEngine:
         self._reap_all_pending(force=True)
         self._log_moved_to_ram("Offload", moved, dev, before)
         if freed > 0:
-            self._maybe_request_cache_free_for_low_ram()
+            self._evict_ram_models_if_critical()
         for state in self._live_states():
             state.recompute_gpu_bytes()
             real_model = state.real_model()
@@ -2605,26 +2803,6 @@ class BidirectionalSwapEngine:
                 return result
         with torch.inference_mode(False), torch.no_grad():
             return original_unpatch(patcher, device_to=device_to, unpatch_weights=unpatch_weights)
-
-
-def _request_cache_free_after_prompt() -> bool:
-    """Ask the prompt worker to reset ComfyUI's cache after the running prompt, as ``/free`` does.
-
-    Returns False when a free is already pending.
-    """
-    from server import PromptServer
-
-    queue = PromptServer.instance.prompt_queue
-    # The mutex is reentrant; holding it keeps a concurrent /free unload_models request from being overwritten.
-    with queue.mutex:
-        flags = queue.get_flags(reset=False)
-        if flags.get("free_memory"):
-            return False
-        if "unload_models" not in flags:
-            # Dropping the cache frees the models; unloading them first would copy their VRAM into the short RAM.
-            queue.set_flag("unload_models", False)
-        queue.set_flag("free_memory", True)
-    return True
 
 
 def _prune_dead_loaded_models() -> int:
@@ -2796,7 +2974,6 @@ def install_workshop_vram_manager() -> bool:
 
         import torch
         import comfy.model_base
-        import execution
         import comfy.model_management as model_management
         import comfy.model_patcher as model_patcher_mod
         import comfy.ops as ops_mod
@@ -2841,7 +3018,13 @@ def install_workshop_vram_manager() -> bool:
                         with engine._lock:
                             need = engine._ensure_free_cuda_for_h2d(dev, int(memory_required), margin=0)
                         if need > 0:
-                            engine._ensure_ram_for_offload(need)
+                            keep_state_ids = {
+                                id(state)
+                                for lm in keep
+                                if getattr(lm, "model", None) is not None
+                                and isinstance((state := getattr(getattr(lm.model, "model", None), "_soya_workshop_vram_state", None)), _SwapModelState)
+                            }
+                            engine._ensure_ram_for_offload(need, exclude_states=keep_state_ids)
                             keep_ids = {
                                 lm.model.clone_base_uuid
                                 for lm in keep
@@ -2945,22 +3128,6 @@ def install_workshop_vram_manager() -> bool:
             apply_model_hook._soya_workshop_vram = True
             apply_model_hook._orig = orig_apply_model
             comfy.model_base.BaseModel.apply_model = apply_model_hook
-
-        # The prompt worker resets the executor's cache for a free_memory flag, before the next prompt starts.
-        orig_reset = execution.PromptExecutor.reset
-        if not getattr(orig_reset, "_soya_workshop_vram", False):
-            @wraps(orig_reset)
-            def reset_hook(self):
-                orig_reset(self)
-                try:
-                    engine.sweep_after_cache_reset()
-                except Exception as exc:
-                    # The prompt worker stops on an exception from reset(); a failed sweep must not end it.
-                    LOGGER.warning("[Soya:WorkshopVRAM] RAM cache sweep after cache reset failed: %s", exc)
-
-            reset_hook._soya_workshop_vram = True
-            reset_hook._orig = orig_reset
-            execution.PromptExecutor.reset = reset_hook
 
         # 5. Universal cast_bias_weight safety net for non-hooked submodule calls
         orig_cast = ops_mod.cast_bias_weight

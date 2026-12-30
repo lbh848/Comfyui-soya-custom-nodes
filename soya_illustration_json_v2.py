@@ -280,6 +280,97 @@ def _track_resolved_cache_node(node) -> None:
             pass
 
 
+def value_references_real_models(
+    value,
+    target_real_model_ids: set[int],
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> bool:
+    """Return True when ``value`` holds a reference to any target real model id."""
+    if not target_real_model_ids or value is None or _depth > 6:
+        return False
+    obj_id = id(value)
+    if obj_id in target_real_model_ids:
+        return True
+    if _seen is None:
+        _seen = set()
+    if obj_id in _seen:
+        return False
+    _seen.add(obj_id)
+
+    for attr in ("model", "cond_stage_model", "first_stage_model"):
+        try:
+            ref = getattr(value, attr, None)
+        except Exception:
+            ref = None
+        if ref is not None and id(ref) in target_real_model_ids:
+            return True
+
+    try:
+        patcher = getattr(value, "patcher", None)
+    except Exception:
+        patcher = None
+    if patcher is not None:
+        if id(patcher) in target_real_model_ids:
+            return True
+        try:
+            patcher_model = getattr(patcher, "model", None)
+        except Exception:
+            patcher_model = None
+        if patcher_model is not None and id(patcher_model) in target_real_model_ids:
+            return True
+
+    try:
+        comp = getattr(value, "component", None)
+    except Exception:
+        comp = None
+    if comp is not None and comp is not value:
+        if value_references_real_models(comp, target_real_model_ids, _depth=_depth + 1, _seen=_seen):
+            return True
+
+    if isinstance(value, dict):
+        for item in value.values():
+            if value_references_real_models(item, target_real_model_ids, _depth=_depth + 1, _seen=_seen):
+                return True
+        return False
+    if isinstance(value, (tuple, list, set, frozenset)):
+        for item in value:
+            if value_references_real_models(item, target_real_model_ids, _depth=_depth + 1, _seen=_seen):
+                return True
+        return False
+
+    try:
+        outputs = getattr(value, "outputs", None)
+    except Exception:
+        outputs = None
+    if outputs is not None and outputs is not value:
+        return value_references_real_models(outputs, target_real_model_ids, _depth=_depth + 1, _seen=_seen)
+    return False
+
+
+def clear_resolved_caches_for_models(target_real_model_ids: set[int]) -> int:
+    """Clear only cached outputs referencing any model id in ``target_real_model_ids``."""
+    if not target_real_model_ids:
+        return 0
+    with _RESOLVED_CACHE_LOCK:
+        nodes = list(_RESOLVED_CACHE_NODES)
+    cleared = 0
+    for node in nodes:
+        had_cache = False
+        cached = getattr(node, "_resolved_cache", None)
+        if cached is not None and value_references_real_models(cached, target_real_model_ids):
+            node._resolved_cache = None
+            had_cache = True
+        lru_cached = getattr(node, "_resolved_lru_cache", None)
+        if lru_cached is not None and value_references_real_models(lru_cached, target_real_model_ids):
+            node._resolved_lru_cache = None
+            had_cache = True
+        if had_cache:
+            cleared += 1
+    return cleared
+
+
 def clear_resolved_caches() -> int:
     """Clear per-node resolved output caches registered via V2/batch reuse helpers."""
     with _RESOLVED_CACHE_LOCK:
