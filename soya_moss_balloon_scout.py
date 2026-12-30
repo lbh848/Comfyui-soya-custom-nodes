@@ -1589,8 +1589,21 @@ def run_attention_scout(
 
     t0 = time.perf_counter()
     scout_sink: dict[str, Any] = {}
+    base_scout_model = model.clone()
+    try:
+        from .soya_snapref_moss import (
+            PREPARE_WRAPPER_KEY,
+            PREPARE_WRAPPER_TYPE,
+            WRAPPER_KEY,
+            WRAPPER_TYPE,
+        )
+
+        base_scout_model.remove_wrappers_with_key(PREPARE_WRAPPER_TYPE, PREPARE_WRAPPER_KEY)
+        base_scout_model.remove_wrappers_with_key(WRAPPER_TYPE, WRAPPER_KEY)
+    except ImportError:
+        pass
     scout_model = patch_moss_attention_router(
-        model.clone(),
+        base_scout_model,
         scout_token_info,
         object_token_info=scout_object_token_info,
         text_token_info=None,

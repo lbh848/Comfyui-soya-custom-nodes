@@ -73,7 +73,6 @@ WRAPPER_KEY = "snapref_moss"
 WRAPPER_TYPE = "diffusion_model"
 PREPARE_WRAPPER_KEY = "snapref_moss_prepare"
 PREPARE_WRAPPER_TYPE = "prepare_sampling"
-_SNAPREF_WORKSPACE_MARGIN_BYTES = 256 * 1024 * 1024
 _DROP_FOR_ENCODE = (
     RUN_KEY,
     ENC_KEY,
@@ -1409,50 +1408,41 @@ class Reader:
                 hook.remove()
         return caches
 
-    def _estimated_branch_vram_bytes(self, device, dtype) -> tuple[int, int, int]:
-        """Return ``(kv_and_f0_bytes, adapter_bytes, max_single_encode_extra_bytes)``."""
+    def _estimated_branch_vram_bytes(self, device, dtype) -> tuple[int, int]:
+        """Return ``(kv_and_f0_bytes, adapter_bytes)`` for this reader's own kept tokens and adapter."""
         if not self.slots or self.strength == 0.0:
-            return 0, 0, 0
+            return 0, 0
         adapter = self.adapter
         elem = _dtype_element_size(dtype)
         kept_tokens = 0
-        max_extra_tokens = 0
         for slot in self.slots:
             for r in slot.refs:
-                full = int(r.latent.shape[-2]) * int(r.latent.shape[-1])
-                kept = int(r.keep.numel()) if r.keep is not None else full
-                kept_tokens += kept
-                # _encode_slots encodes one ref at a time and immediately slices r.keep.
-                max_extra_tokens = max(max_extra_tokens, max(0, full - kept))
-        bytes_per_token = int(adapter.layers) * 2 * int(adapter.dim) * elem
-        kv_bytes = kept_tokens * bytes_per_token
+                kept_tokens += (
+                    int(r.keep.numel())
+                    if r.keep is not None
+                    else int(r.latent.shape[-2]) * int(r.latent.shape[-1])
+                )
+        kv_bytes = kept_tokens * int(adapter.layers) * 2 * int(adapter.dim) * elem
         # rotate_to() clones the f-axis frequency subset into _f0 (1/8 of total K/V bytes).
         kv_and_f0_bytes = kv_bytes + (kv_bytes // 8)
-        max_single_encode_extra_bytes = max_extra_tokens * bytes_per_token
         adapter_bytes = 0 if adapter.is_on_device(device, dtype) else adapter.device_nbytes(dtype)
-        return kv_and_f0_bytes, adapter_bytes, max_single_encode_extra_bytes
+        return kv_and_f0_bytes, adapter_bytes
 
     def estimated_additional_vram_bytes(self, device, dtype) -> int:
         kv_needed = 0
         adapter_needed = 0
-        encode_extra = 0
         if self.char_active:
-            branch_kv, branch_ad, branch_extra = self._estimated_branch_vram_bytes(device, dtype)
+            branch_kv, branch_ad = self._estimated_branch_vram_bytes(device, dtype)
             kv_needed += branch_kv
             adapter_needed += branch_ad
-            encode_extra = max(encode_extra, branch_extra)
         style_reader = self.style_reader if (self.style_reader is not None and self.style_reader.active) else None
         if style_reader is not None:
-            branch_kv, branch_ad, branch_extra = style_reader._estimated_branch_vram_bytes(device, dtype)
+            branch_kv, branch_ad = style_reader._estimated_branch_vram_bytes(device, dtype)
             kv_needed += branch_kv
             adapter_needed += branch_ad
-            encode_extra = max(encode_extra, branch_extra)
         if device is not None and getattr(device, "type", None) == "cuda":
             kv_needed = max(0, kv_needed - STORE.current_nbytes(device))
-        total_needed = kv_needed + adapter_needed
-        if total_needed > 0:
-            total_needed += max(_SNAPREF_WORKSPACE_MARGIN_BYTES, encode_extra)
-        return total_needed
+        return kv_needed + adapter_needed
 
     def prepare_sampling_wrapper(self, executor, model, noise_shape, conds, model_options=None, **kwargs):
         if not self.active:

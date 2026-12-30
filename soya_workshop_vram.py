@@ -33,6 +33,8 @@ _MAX_PINNED_BYTES_CAP = 3 * _GIB
 _MAX_PINNED_RAM_FRACTION = 0.15
 _MIN_AVAILABLE_RAM_FOR_PIN_BYTES = int(2.5 * _GIB)
 _MIN_AVAILABLE_RAM_FOR_KEEP_PATCHED_BYTES = 3 * _GIB
+_MIN_AVAILABLE_RAM_FOR_OFFLOAD_HEADROOM_BYTES = int(1.5 * _GIB)
+_CRITICAL_RAM_RESET_FLOOR_BYTES = int(1.5 * _GIB)
 _MIN_WEIGHT_BUDGET_BYTES = 512 * _MIB
 _OOM_BACKOFF_STEP_BYTES = 512 * _MIB
 _PREFETCH_EXTRA_MARGIN_BYTES = 256 * _MIB
@@ -800,16 +802,18 @@ class BidirectionalSwapEngine:
             self._log_memory_change(f"Discarded {names}; next use re-reads the model file", device, before)
 
     def _ensure_ram_for_offload(self, nbytes: int, *, request_free: bool = True) -> None:
-        """Keep 3 GiB of RAM available before ``nbytes`` of weights move from VRAM to RAM.
+        """Reclaim stale caches and unused cached models before ``nbytes`` moves from VRAM to RAM.
 
-        Callers run this before collecting victims, whose references would keep dropped models alive.
+        Does not speculatively reset the active prompt's cache before the swap happens; callers
+        check post-offload available RAM via ``_maybe_request_cache_free_for_low_ram``.
         """
+        del request_free
         import comfy.memory_management
         from comfy_execution.utils import get_executing_context
         from . import soya_vram_handoff
 
         with self._lock:
-            target = int(nbytes) + _MIN_AVAILABLE_RAM_FOR_KEEP_PATCHED_BYTES
+            target = int(nbytes) + _MIN_AVAILABLE_RAM_FOR_OFFLOAD_HEADROOM_BYTES
             avail = _available_system_ram()
             if avail is None or avail >= target or self._any_sampling():
                 return
@@ -845,15 +849,22 @@ class BidirectionalSwapEngine:
                     ", ".join(f"{name} {size / _MIB:.1f} MiB" for name, size in dropped),
                     after_sweep / _MIB, after_drop / _MIB,
                 )
-            if after_drop < target and request_free:
-                # Module caches outlive ComfyUI's cache reset and would keep a patched model alive.
-                self._sweep_after_cache_reset = True
-                if _request_cache_free_after_prompt():
-                    LOGGER.info(
-                        "[Soya:WorkshopVRAM] Low RAM (%.1f MiB available): the running prompt still uses the cached "
-                        "models; ComfyUI's cache will be freed after it finishes",
-                        after_drop / _MIB,
-                    )
+
+    def _maybe_request_cache_free_for_low_ram(self) -> None:
+        """Schedule a post-prompt cache reset only when actual post-offload RAM is critical."""
+        with self._lock:
+            if self._any_sampling():
+                return
+            avail = _available_system_ram()
+            if avail is None or avail >= _CRITICAL_RAM_RESET_FLOOR_BYTES:
+                return
+            self._sweep_after_cache_reset = True
+            if _request_cache_free_after_prompt():
+                LOGGER.info(
+                    "[Soya:WorkshopVRAM] Critical RAM after offload (%.1f MiB available): "
+                    "ComfyUI's cache will be freed after the prompt finishes",
+                    avail / _MIB,
+                )
 
     def sweep_after_cache_reset(self) -> None:
         """Clear Soya RAM caches once ComfyUI's cache reset that a low-RAM offload requested has run."""
@@ -1870,6 +1881,8 @@ class BidirectionalSwapEngine:
                 else:
                     v_state.sync_streaming_hooks(dev)
         self._log_moved_to_ram(load_name, moved, dev, before)
+        if any(moved.values()):
+            self._maybe_request_cache_free_for_low_ram()
         if unfit_bytes:
             LOGGER.warning(
                 "[Soya:WorkshopVRAM] %s: %.1f MiB cannot stream and no VRAM is left to free; it may spill to shared memory",
@@ -2277,6 +2290,7 @@ class BidirectionalSwapEngine:
             if freed:
                 torch.cuda.empty_cache()
                 self._log_moved_to_ram("Offload", {state.model_name: freed}, dev, before)
+                self._maybe_request_cache_free_for_low_ram()
             return freed
 
     def offload_models(self, models: list[Any], device: Any, memory_to_free: int | None = None) -> int:
@@ -2309,6 +2323,8 @@ class BidirectionalSwapEngine:
         self._sync_device_streams(dev)
         self._reap_all_pending(force=True)
         self._log_moved_to_ram("Offload", moved, dev, before)
+        if freed > 0:
+            self._maybe_request_cache_free_for_low_ram()
         for state in self._live_states():
             state.recompute_gpu_bytes()
             real_model = state.real_model()
