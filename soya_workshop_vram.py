@@ -271,6 +271,7 @@ class _SwapModelState:
         self.streaming_hooks_active: bool = False
         self.last_used: int = 0
         self.spill_warned: bool = False
+        self.runtime_trim_attempted: bool = False
         self._wrapped_embeddings: list[tuple[Any, Any, bool]] = []
         self._registered_module_ids: list[int] = []
         self._finalizer: weakref.finalize | None = None
@@ -823,7 +824,7 @@ class BidirectionalSwapEngine:
             # Sweep once per prompt; later loads in the same prompt go straight to ComfyUI's cache release.
             if prompt_id is None or prompt_id != self._swept_prompt_id:
                 self._swept_prompt_id = prompt_id
-                swept = soya_vram_handoff.clear_soya_ram_caches()
+                swept = soya_vram_handoff.clear_soya_ram_caches(include_active_reuse=False)
                 gc.collect()
                 # The sweep can free whole models, such as stable_model_reuse's patched copy.
                 self._recompute_global_gpu_bytes()
@@ -1502,6 +1503,17 @@ class BidirectionalSwapEngine:
         patcher = state.active_patcher_ref() if state.active_patcher_ref is not None else None
         return (state, candidates[0], patcher)
 
+    def _inactive_gpu_bytes_on_device(self, active_state: _SwapModelState, dev: Any) -> int:
+        total = 0
+        for s in self._live_states():
+            if s is active_state or s.gpu_bytes <= 0 or s.is_sampling():
+                continue
+            patcher = s.active_patcher_ref() if s.active_patcher_ref is not None else None
+            if patcher is not None and _normalize_device(getattr(patcher, "load_device", None)) != dev:
+                continue
+            total += s.gpu_bytes
+        return total
+
     def _finalize_evicted_states_locked(
         self,
         affected: list[tuple[_SwapModelState, Any | None]],
@@ -1576,7 +1588,8 @@ class BidirectionalSwapEngine:
                     if live_state.is_sampling():
                         exclude_states.add(id(live_state))
                 shortfall = (needed + floor) - avail_effective
-                self._ensure_ram_for_offload(shortfall)
+                if not self._any_sampling():
+                    self._ensure_ram_for_offload(shortfall)
                 evictable = self._collect_evictable_units(exclude_states=exclude_states, device=dev)
                 before = self._memory_snapshot(dev)
                 moved: dict[str, int] = {}
@@ -1631,13 +1644,14 @@ class BidirectionalSwapEngine:
             inactive_free_target = min(_RUNTIME_INACTIVE_FREE_TARGET_BYTES, int(total_vram * 0.15))
             active_free_floor = min(_RUNTIME_ACTIVE_FREE_FLOOR_BYTES, int(total_vram * 0.06))
             active_free_target = min(_RUNTIME_ACTIVE_FREE_TARGET_BYTES, int(total_vram * 0.10))
-            has_inactive_gpu = (self._total_gpu_bytes - state.gpu_bytes) > 0
+            has_inactive_gpu = self._inactive_gpu_bytes_on_device(state, dev) > 0
 
             if has_inactive_gpu:
                 if budget_overflow <= 0 and free_cuda >= inactive_free_floor:
                     return 0
             else:
-                if free_cuda >= active_free_floor:
+                phase_b_floor = (active_free_floor // 2) if state.runtime_trim_attempted else active_free_floor
+                if free_cuda >= phase_b_floor:
                     return 0
 
             # Pressure detected: reconcile locations and recompute exact figures.
@@ -1655,13 +1669,12 @@ class BidirectionalSwapEngine:
                 persistent_untracked=True,
             )
             budget_overflow = max(0, self._total_gpu_bytes - live_budget)
-            has_inactive_gpu = (self._total_gpu_bytes - state.gpu_bytes) > 0
+            has_inactive_gpu = self._inactive_gpu_bytes_on_device(state, dev) > 0
             total_freed = 0
 
             # Phase A: Evict inactive models first (LRU order).
             if has_inactive_gpu and (budget_overflow > 0 or free_cuda < inactive_free_floor):
                 need = max(budget_overflow, max(0, inactive_free_target - free_cuda))
-                self._ensure_ram_for_offload(need)
                 before = self._memory_snapshot(dev)
                 evictable = self._collect_evictable_units(exclude_states={id(state)}, device=dev)
                 moved: dict[str, int] = {}
@@ -1677,14 +1690,14 @@ class BidirectionalSwapEngine:
                         affected.append((v_state, v_patcher))
                 if freed > 0:
                     self._finalize_evicted_states_locked(affected, dev, trim_cache=True)
+                    state.runtime_trim_attempted = False
                     if state.stream_budget > 0:
                         state.stream_budget = max(_MIN_WEIGHT_BUDGET_BYTES, min(state.stream_budget, live_budget))
                     self._log_moved_to_ram(f"Runtime VRAM pressure ({phase})", moved, dev, before)
                     total_freed += freed
 
-            # Phase B: Tail-block streaming fallback only when no inactive GPU weights remain.
-            has_inactive_gpu = (self._total_gpu_bytes - state.gpu_bytes) > 0
-            if has_inactive_gpu:
+            # Phase B: Tail-block streaming fallback only when no evictable inactive GPU weights freed memory.
+            if self._inactive_gpu_bytes_on_device(state, dev) > 0 and total_freed > 0:
                 return total_freed
 
             pre_trim_free_cuda = int(torch.cuda.mem_get_info(dev)[0])
@@ -1699,7 +1712,9 @@ class BidirectionalSwapEngine:
                 persistent_untracked=True,
             )
             budget_overflow = max(0, self._total_gpu_bytes - live_budget)
-            if pre_trim_free_cuda < active_free_floor:
+            phase_b_floor = (active_free_floor // 2) if state.runtime_trim_attempted else active_free_floor
+            if pre_trim_free_cuda < phase_b_floor:
+                state.runtime_trim_attempted = True
                 torch.cuda.empty_cache()
                 post_trim_free_cuda = int(torch.cuda.mem_get_info(dev)[0])
                 if post_trim_free_cuda < active_free_floor:
@@ -1712,7 +1727,6 @@ class BidirectionalSwapEngine:
                     candidates = state.evictable_units()
                     max_evict = max(0, len(candidates) - 1)
                     if max_evict > 0:
-                        self._ensure_ram_for_offload(active_need)
                         before_active = self._memory_snapshot(dev)
                         moved_active: dict[str, int] = {}
                         active_freed = 0
@@ -1725,6 +1739,7 @@ class BidirectionalSwapEngine:
                                 moved_active[state.model_name] = moved_active.get(state.model_name, 0) + nbytes
                         if active_freed > 0:
                             self._finalize_evicted_states_locked([(state, patcher)], dev, trim_cache=True)
+                            state.runtime_trim_attempted = False
                             state.stream_budget = max(
                                 _MIN_WEIGHT_BUDGET_BYTES,
                                 min(state.stream_budget or live_budget, self._total_gpu_bytes),
@@ -1806,6 +1821,7 @@ class BidirectionalSwapEngine:
             self._use_counter += 1
             state.last_used = self._use_counter
             state.spill_warned = False
+            state.runtime_trim_attempted = False
             state.active_patcher_ref = weakref.ref(patcher)
             state.stream_budget = weight_budget
             self._sync_patcher_uuid(patcher, state, dev, force_patch_weights=force_patch_weights)

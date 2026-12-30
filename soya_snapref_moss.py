@@ -1457,14 +1457,49 @@ class Reader:
         extra_vram = self.estimated_additional_vram_bytes(device, dtype)
         if extra_vram <= 0:
             return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
-        from . import soya_workshop_vram
+        try:
+            from . import soya_workshop_vram
+        except ImportError:
+            soya_workshop_vram = None
 
-        if soya_workshop_vram.is_enabled():
+        if soya_workshop_vram is not None and soya_workshop_vram.is_enabled():
             with soya_workshop_vram.reserve_sampling_vram(extra_vram):
                 return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
+        import comfy.memory_management
         import comfy.model_management as mm
 
-        mm.free_memory(extra_vram + mm.minimum_inference_memory(), device)
+        target_free = extra_vram + mm.minimum_inference_memory()
+        shortfall = target_free - mm.get_free_memory(device)
+        if shortfall > 0:
+            active_patchers = (
+                model,
+                *model.get_nested_additional_models(),
+                *model.model_patches_models(),
+            )
+            active_ids = {p.clone_base_uuid for p in active_patchers if p is not None}
+            if bool(getattr(comfy.memory_management, "aimdo_enabled", False)):
+                remaining = int(shortfall)
+                for lm in reversed(list(mm.current_loaded_models)):
+                    if remaining <= 0:
+                        break
+                    patcher = getattr(lm, "model", None)
+                    if (
+                        patcher is None
+                        or patcher.load_device != device
+                        or patcher.clone_base_uuid in active_ids
+                        or patcher.loaded_size() <= 0
+                    ):
+                        continue
+                    freed = patcher.partially_unload(patcher.offload_device, remaining)
+                    remaining -= max(0, int(freed or 0))
+                mm.soft_empty_cache()
+            else:
+                keep_loaded = [
+                    lm for lm in mm.current_loaded_models
+                    if getattr(lm, "model", None) is not None
+                    and lm.model.clone_base_uuid in active_ids
+                ]
+                mm.free_memory(target_free, device, keep_loaded=keep_loaded)
         return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
 
     def caches_for(self, dm, x, transformer_options=None) -> _CacheSet:
@@ -1484,9 +1519,12 @@ class Reader:
             STORE.clear()
             release_all_adapters(except_token=adapter.token)
             if x.device.type == "cuda":
-                from . import soya_workshop_vram
+                try:
+                    from . import soya_workshop_vram
+                except ImportError:
+                    soya_workshop_vram = None
 
-                if soya_workshop_vram.is_enabled():
+                if soya_workshop_vram is not None and soya_workshop_vram.is_enabled():
                     needed = self.estimated_additional_vram_bytes(x.device, x.dtype)
                     if needed > 0:
                         soya_workshop_vram.ensure_vram_for_allocation(

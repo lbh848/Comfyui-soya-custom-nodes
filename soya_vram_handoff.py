@@ -63,8 +63,12 @@ def _loaded_sibling(module_name: str):
     return sys.modules.get(f"{pkg}.{module_name}")
 
 
-def clear_soya_ram_caches() -> list[str]:
-    """Clear RAM-resident caches owned by already-loaded Soya custom node modules."""
+def clear_soya_ram_caches(*, include_active_reuse: bool = True) -> list[str]:
+    """Clear RAM-resident caches owned by already-loaded Soya custom node modules.
+
+    Set ``include_active_reuse=False`` for mid-prompt RAM trims so active V2 loader
+    reuse caches and CPU SnapRef latent caches stay intact across prompts.
+    """
     cleared: list[str] = []
 
     def run_clear(module_name: str, label: str, action) -> None:
@@ -77,7 +81,8 @@ def clear_soya_ram_caches() -> list[str]:
         except Exception as exc:
             LOGGER.warning("[SOYA LocalLLM] Failed clearing %s: %s", label, exc)
 
-    run_clear("soya_illustration_json_v2", "json_reuse", lambda m: m.clear_resolved_caches())
+    if include_active_reuse:
+        run_clear("soya_illustration_json_v2", "json_reuse", lambda m: m.clear_resolved_caches())
     run_clear("soya_stable_model_reuse", "stable_model_reuse", lambda m: m.clear_stable_model_reuse_cache())
     run_clear("soya_anima_tagger", "anima_tagger", lambda m: m._release_worker())
     run_clear("soya_wd14_tagger", "wd14_tagger", lambda m: m.clear_model_cache())
@@ -86,11 +91,12 @@ def clear_soya_ram_caches() -> list[str]:
         "snapref",
         lambda m: (m.clear_ref_latent_cache(), m.clear_adapter_cache()),
     )
-    run_clear(
-        "soya_snapref_moss",
-        "snapref_moss",
-        lambda m: (m.release_all_adapters(), m.release_cache(), m.clear_ref_latent_cache()),
-    )
+    if include_active_reuse:
+        run_clear(
+            "soya_snapref_moss",
+            "snapref_moss",
+            lambda m: (m.release_all_adapters(), m.release_cache(), m.clear_ref_latent_cache()),
+        )
     run_clear("soya_moss_i2i_reference", "moss_i2i_ref", lambda m: m._clear_older_caches())
     run_clear("soya_face_match_v2_core", "face_match_clip", lambda m: m._main_clip_cache.clear())
     run_clear("soya_ipa_patch_maker", "ipa_patch_clip", lambda m: m._main_clip_cache.clear())

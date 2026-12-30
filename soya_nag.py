@@ -497,7 +497,10 @@ def patch_moss_nag(model, negative, *, scale: float = DEFAULT_NAG_SCALE,
         device = getattr(model, "load_device", None)
         if device is None or getattr(device, "type", None) != "cuda":
             return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
-        from . import soya_workshop_vram
+        try:
+            from . import soya_workshop_vram
+        except ImportError:
+            return executor(model, noise_shape, conds, model_options=model_options, **kwargs)
 
         if not soya_workshop_vram.is_enabled():
             return executor(model, noise_shape, conds, model_options=model_options, **kwargs)

@@ -1602,6 +1602,14 @@ def run_attention_scout(
         base_scout_model.remove_wrappers_with_key(WRAPPER_TYPE, WRAPPER_KEY)
     except ImportError:
         pass
+    try:
+        import comfy.patcher_extension
+        from .soya_nag import _MOSS_PREPARE_KEY, _MOSS_WRAPPER_KEY
+
+        base_scout_model.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.PREPARE_SAMPLING, _MOSS_PREPARE_KEY)
+        base_scout_model.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, _MOSS_WRAPPER_KEY)
+    except ImportError:
+        pass
     scout_model = patch_moss_attention_router(
         base_scout_model,
         scout_token_info,
