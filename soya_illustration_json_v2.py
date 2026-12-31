@@ -349,25 +349,22 @@ def value_references_real_models(
     return False
 
 
-def clear_resolved_caches_for_models(target_real_model_ids: set[int]) -> int:
-    """Clear only cached outputs referencing any model id in ``target_real_model_ids``."""
+def clear_resolved_caches_for_models(target_real_model_ids: set[int]) -> list[tuple]:
+    """Clear only cached outputs referencing any model id in ``target_real_model_ids``.
+
+    Returns the cleared ``(node, attribute, value)`` items so a failed eviction can put them back.
+    """
     if not target_real_model_ids:
-        return 0
+        return []
     with _RESOLVED_CACHE_LOCK:
         nodes = list(_RESOLVED_CACHE_NODES)
-    cleared = 0
+    cleared = []
     for node in nodes:
-        had_cache = False
-        cached = getattr(node, "_resolved_cache", None)
-        if cached is not None and value_references_real_models(cached, target_real_model_ids):
-            node._resolved_cache = None
-            had_cache = True
-        lru_cached = getattr(node, "_resolved_lru_cache", None)
-        if lru_cached is not None and value_references_real_models(lru_cached, target_real_model_ids):
-            node._resolved_lru_cache = None
-            had_cache = True
-        if had_cache:
-            cleared += 1
+        for attr in ("_resolved_cache", "_resolved_lru_cache"):
+            cached = getattr(node, attr, None)
+            if cached is not None and value_references_real_models(cached, target_real_model_ids):
+                setattr(node, attr, None)
+                cleared.append((node, attr, cached))
     return cleared
 
 

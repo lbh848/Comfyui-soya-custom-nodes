@@ -169,14 +169,14 @@ def _references_real_models(
     return False
 
 
-def _clear_resolved_caches_for_models(target_real_model_ids: set[int]) -> int:
+def _clear_resolved_caches_for_models(target_real_model_ids: set[int]) -> list[tuple[Any, str, Any]]:
     if not target_real_model_ids or not __package__:
-        return 0
+        return []
     mod = sys.modules.get(f"{__package__}.soya_illustration_json_v2")
     helper = getattr(mod, "clear_resolved_caches_for_models", None) if mod is not None else None
     if callable(helper):
-        return int(helper(target_real_model_ids))
-    return 0
+        return helper(target_real_model_ids)
+    return []
 
 
 def _is_quantized_tensor(tensor: Any) -> bool:
@@ -933,7 +933,7 @@ class BidirectionalSwapEngine:
         state_ref: weakref.ReferenceType[_SwapModelState],
         ram_cache: Any,
     ) -> tuple[bool, str, int]:
-        """Drop one model's cache references and collect it only if nothing active still holds it."""
+        """Drop one model's cache references and collect it; put them back if something active still holds it."""
         state = state_ref()
         if state is None:
             return False, "", 0
@@ -944,31 +944,33 @@ class BidirectionalSwapEngine:
         model_name = state.model_name
         ram_bytes = state.total_cpu_bytes()
         real_ref = weakref.ref(real_model)
-        # Drop strong references before gc.collect(); unit.modules can include real_model itself.
-        del real_model, state
 
-        _clear_resolved_caches_for_models({target_id})
+        dropped_caches = _clear_resolved_caches_for_models({target_id})
+        dropped_items: list[tuple[dict, Any, Any]] = []
+        active_evictions = getattr(ram_cache, "active_evictions", False)
         if ram_cache is not None:
             gen = getattr(ram_cache, "generation", None)
             used_gen = getattr(ram_cache, "used_generation", None)
             timestamps = getattr(ram_cache, "timestamps", None)
             children = getattr(ram_cache, "children", None)
+            stores = [store for store in (ram_cache.cache, used_gen, timestamps, children) if isinstance(store, dict)]
             entry = None
             for key, entry in list(ram_cache.cache.items()):
                 if _references_real_models(getattr(entry, "outputs", None), {target_id}):
                     if isinstance(used_gen, dict) and used_gen.get(key) == gen:
                         ram_cache.active_evictions = True
-                    ram_cache.cache.pop(key, None)
-                    if isinstance(used_gen, dict):
-                        used_gen.pop(key, None)
-                    if isinstance(timestamps, dict):
-                        timestamps.pop(key, None)
-                    if isinstance(children, dict):
-                        children.pop(key, None)
+                    dropped_items.extend((store, key, store.pop(key)) for store in stores if key in store)
             entry = None
 
+        # Only the model holds what was dropped: that cycle cannot keep it alive through gc.collect(),
+        # yet the references are still there to put back when something else does.
+        real_model._soya_dropped_references = (dropped_caches, dropped_items)
+        # Drop strong references before gc.collect(); unit.modules can include real_model itself.
+        del real_model, state, dropped_caches, dropped_items
+
         gc.collect()
-        if real_ref() is None:
+        real_model = real_ref()
+        if real_model is None:
             try:
                 self._discarded_models.remove(model_name)
             except ValueError:
@@ -981,6 +983,15 @@ class BidirectionalSwapEngine:
             self._pinned_bytes_used = sum(s.total_pinned_bytes() for s in self._live_states())
             self._recompute_global_gpu_bytes()
             return True, model_name, ram_bytes
+
+        # Clearing the caches freed nothing, so the next prompt must still find the model in them.
+        dropped_caches, dropped_items = real_model.__dict__.pop("_soya_dropped_references")
+        for node, attr, cached in dropped_caches:
+            setattr(node, attr, cached)
+        for store, key, value in dropped_items:
+            store[key] = value
+        if ram_cache is not None:
+            ram_cache.active_evictions = active_evictions
         return False, model_name, 0
 
     def _evict_oldest_ram_models_locked(
