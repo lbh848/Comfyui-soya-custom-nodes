@@ -359,6 +359,7 @@ class _SwapModelState:
         self.recently_finished: list[_SwapUnit] = []
         self.active_unit: _SwapUnit | None = None
         self.active_patcher_ref: weakref.ReferenceType[Any] | None = None
+        self.root_patcher_ref: weakref.ReferenceType[Any] | None = None
         self.applied_patches_uuid: Any = None
         self.gpu_bytes: int = 0
         self.stream_budget: int = 0
@@ -765,6 +766,7 @@ class BidirectionalSwapEngine:
         state.recently_finished.clear()
         state.active_unit = None
         state.active_patcher_ref = None
+        state.root_patcher_ref = None
         state.module_to_unit.clear()
         state.key_to_unit.clear()
         state.block_units.clear()
@@ -2143,6 +2145,11 @@ class BidirectionalSwapEngine:
             state.spill_warned = False
             state.runtime_trim_attempted = False
             state.active_patcher_ref = weakref.ref(patcher)
+            # Clones hold their parents strongly, so the root outlives every clone made from it.
+            root = patcher
+            while root.parent is not None and root.parent.model is patcher.model:
+                root = root.parent
+            state.root_patcher_ref = weakref.ref(root)
             state.stream_budget = weight_budget
             self._sync_patcher_uuid(patcher, state, dev, force_patch_weights=force_patch_weights)
             self._apply_wrapper_patches(patcher, state, dev)
@@ -2268,10 +2275,6 @@ class BidirectionalSwapEngine:
             except Exception as exc:
                 LOGGER.warning("[Soya:WorkshopVRAM] Local LLM handoff before load failed: %s", exc)
 
-        model_management.cleanup_models_gc()
-        _prune_dead_loaded_models()
-        self._release_discarded_models(model_management.get_torch_device())
-
         # Order-preserving dedup matching ComfyUI core.
         models_temp: dict[Any, None] = {}
         for m in models_list:
@@ -2281,6 +2284,10 @@ class BidirectionalSwapEngine:
                     models_temp[mm] = None
         deduped = list(models_temp)
         deduped.reverse()
+
+        _prune_dead_loaded_models(deduped)
+        model_management.cleanup_models_gc()
+        self._release_discarded_models(model_management.get_torch_device())
 
         cuda_models: list[Any] = []
         other_models: list[Any] = []
@@ -2805,18 +2812,36 @@ class BidirectionalSwapEngine:
             return original_unpatch(patcher, device_to=device_to, unpatch_weights=unpatch_weights)
 
 
-def _prune_dead_loaded_models() -> int:
-    """Remove LoadedModel entries whose weak-referenced real_model is missing or collected."""
+def _prune_dead_loaded_models(requested: list[Any] | tuple[Any, ...] = ()) -> int:
+    """Remove LoadedModel entries whose real_model is collected or owned by another listed or requested patcher.
+
+    A clone and its parent collected in one gc batch skip LoadedModel._switch_parent, which strands the
+    entry while the loader's patcher still owns the weights. Such an entry goes back to the root patcher.
+    """
     import comfy.model_management as model_management
 
     loaded = getattr(model_management, "current_loaded_models", None)
     if not isinstance(loaded, list):
         return 0
+    owners = [*requested, *(lm.model for lm in loaded if lm.model is not None)]
     removed = 0
     for i in range(len(loaded) - 1, -1, -1):
         lm = loaded[i]
         real_ref = getattr(lm, "real_model", None)
-        if real_ref is None or real_ref() is None:
+        real_model = real_ref() if real_ref is not None else None
+        if real_model is not None and lm.model is not None:
+            continue
+        shared = real_model is not None and any(getattr(owner, "model", None) is real_model for owner in owners)
+        if real_model is not None and not shared:
+            state = getattr(real_model, "_soya_workshop_vram_state", None)
+            root_ref = state.root_patcher_ref if isinstance(state, _SwapModelState) else None
+            root = root_ref() if root_ref is not None else None
+            if root is not None:
+                lm._set_model(root)
+                lm.device = root.load_device
+                owners.append(root)
+                LOGGER.info("[Soya:WorkshopVRAM] Restored stranded LoadedModel entry for %s.", state.model_name)
+        else:
             finalizer = getattr(lm, "model_finalizer", None)
             if finalizer is not None:
                 try:
@@ -3011,6 +3036,7 @@ def install_workshop_vram_manager() -> bool:
             @wraps(orig_free)
             def free_memory_hook(memory_required, device, keep_loaded=None, for_dynamic=False, pins_required=0, ram_required=0):
                 keep = [] if keep_loaded is None else list(keep_loaded)
+                _prune_dead_loaded_models()
                 if device is not None and memory_required < 1e29:
                     dev = _normalize_device(device)
                     if dev is not None and dev.type == "cuda":
@@ -3040,7 +3066,6 @@ def install_workshop_vram_manager() -> bool:
                             ]
                             if candidates:
                                 engine.offload_models(candidates, dev, memory_to_free=need)
-                _prune_dead_loaded_models()
                 with torch.inference_mode(False), torch.no_grad():
                     return orig_free(
                         memory_required,
@@ -3054,6 +3079,23 @@ def install_workshop_vram_manager() -> bool:
             free_memory_hook._soya_workshop_vram = True
             free_memory_hook._orig = orig_free
             model_management.free_memory = free_memory_hook
+
+        # Every load, free_memory and prompt start calls cleanup_models_gc; collect once per orphaned entry.
+        orig_cleanup_gc = model_management.cleanup_models_gc
+        if not getattr(orig_cleanup_gc, "_soya_workshop_vram", False):
+            @wraps(orig_cleanup_gc)
+            def cleanup_models_gc_hook():
+                _prune_dead_loaded_models()
+                orphans = [lm for lm in model_management.current_loaded_models if lm.is_dead()]
+                if all(getattr(lm, "_soya_orphan_collected", False) for lm in orphans):
+                    return
+                orig_cleanup_gc()
+                for lm in orphans:
+                    lm._soya_orphan_collected = True
+
+            cleanup_models_gc_hook._soya_workshop_vram = True
+            cleanup_models_gc_hook._orig = orig_cleanup_gc
+            model_management.cleanup_models_gc = cleanup_models_gc_hook
 
         # 3. unload_all_models hook (cleanly release VRAM + pinned RAM, then detach unloaded states)
         orig_unload_all = model_management.unload_all_models
