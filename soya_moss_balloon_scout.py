@@ -21,9 +21,11 @@ decoding/re-encoding, and without attention biases:
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import logging
 import math
+import os
 import re
 import time
 from typing import Any, Optional, Sequence
@@ -41,6 +43,9 @@ MOSS_SCOUT_POSITIVE_ATTACHMENT = "soya_moss_scout_positive"
 # skipping blocks 31..41 (~26% of DiT compute).
 SCOUT_PROBE_LAYERS = frozenset({14, 18, 22, 26, 30})
 SCOUT_STOP_LAYER = max(SCOUT_PROBE_LAYERS)
+
+# Set on the per-run occurrence tensor so tracked faces reach the planner with the silhouettes.
+_SCOUT_FACES_ATTR = "soya_scout_faces"
 
 _TAIL_CLAUSE_RE = re.compile(
     r",\s*(?:(?:single\s+)?(?:short\s+)?(?:tail|circle trail)\s+pointing\s+[^.\"]+?|no\s+tail)(?=\.|$)",
@@ -452,6 +457,56 @@ def _panel_valid_mask(
     return valid
 
 
+# Heads may cross a panel border by this much of the page and still belong to the panel.
+_FACE_PANEL_MARGIN = 0.06
+# Hair around a detected face box, as shares of its size. The crown keeps the face core
+# about a third of the way down ``head_box``, where the placement penalties expect it.
+_FACE_CROWN_SHARE = 0.45
+_FACE_SIDE_SHARE = 0.10
+
+
+def _apply_tracked_face(
+    geom: dict[str, Any],
+    faces: Optional[Sequence[Sequence[float]]],
+    panel_bbox: Sequence[float],
+    excluded_boxes: Sequence[Sequence[float]],
+) -> None:
+    """Replace the silhouette head in ``geom`` when exactly one tracked face is reliable."""
+    if faces is None:
+        geom["head_source"] = "fallback:not-tracked"
+        return
+    px0, py0, px1, py1 = (float(v) for v in panel_bbox)
+    inside = []
+    for box in faces:
+        cx = (box[0] + box[2]) * 0.5
+        cy = (box[1] + box[3]) * 0.5
+        in_panel = (
+            px0 - _FACE_PANEL_MARGIN <= cx <= px1 + _FACE_PANEL_MARGIN
+            and py0 - _FACE_PANEL_MARGIN <= cy <= py1 + _FACE_PANEL_MARGIN
+        )
+        if in_panel and not any(ex[0] <= cx <= ex[2] and ex[1] <= cy <= ex[3] for ex in excluded_boxes or ()):
+            inside.append((box, cx, cy))
+    if len(inside) != 1:
+        reason = "ambiguous" if inside else ("off-panel" if faces else "no-face")
+        geom["head_source"] = f"fallback:{reason}"
+        return
+    (x0, y0, x1, y1), cx, cy = inside[0]
+    body_y0, body_y1 = geom["body_box"][1], geom["body_box"][3]
+    if cy > body_y0 + (body_y1 - body_y0) * 0.6:
+        geom["head_source"] = "fallback:low-in-body"
+        return
+    side = (x1 - x0) * _FACE_SIDE_SHARE
+    geom["head_cx"] = cx
+    geom["head_cy"] = cy
+    geom["head_box"] = [
+        max(0.0, x0 - side),
+        max(0.0, y0 - (y1 - y0) * _FACE_CROWN_SHARE),
+        min(1.0, x1 + side),
+        y1,
+    ]
+    geom["head_source"] = "tracked"
+
+
 def _locate_panel_characters_from_occurrences(
     occ_weights_np: np.ndarray,
     occ_item_indices: Sequence[int],
@@ -461,6 +516,7 @@ def _locate_panel_characters_from_occurrences(
     *,
     speaker_item_index: Optional[int],
     local_y_band: bool = False,
+    faces_by_item: Optional[dict[int, list[list[float]]]] = None,
 ) -> dict[int, dict[str, Any]]:
     """Locate characters using their exact per-item occurrence silhouette channels."""
     num_occ, H, W = occ_weights_np.shape
@@ -475,6 +531,8 @@ def _locate_panel_characters_from_occurrences(
         ch_map = np.where(valid, occ_weights_np[occ_i], 0.0)
         geom = _extract_character_geometry(ch_map, panel_bbox, occ_i)
         if geom is not None:
+            faces = None if faces_by_item is None else faces_by_item.get(int(item_idx), [])
+            _apply_tracked_face(geom, faces, panel_bbox, excluded_boxes)
             located[int(item_idx)] = geom
 
     _assign_relative_positions(
@@ -1239,6 +1297,7 @@ def plan_balloons_from_silhouettes(
         if use_occurrences else None
     )
     occ_indices_list = [int(v) for v in (occ_item_indices or ())] if use_occurrences else []
+    faces_by_item = getattr(occ_weights_mhw, _SCOUT_FACES_ATTR, None)
 
     # Build fallback visual descriptors per character item index and per name.
     char_visuals_by_idx: dict[int, str] = {}
@@ -1347,6 +1406,7 @@ def plan_balloons_from_silhouettes(
                 panel_item_indices,
                 speaker_item_index=spk_item_idx,
                 local_y_band=(panel_shape == "unstructured"),
+                faces_by_item=faces_by_item,
             )
             active_weights_np = occ_weights_np
             active_speaker_key = spk_item_idx
@@ -1433,6 +1493,7 @@ def plan_balloons_from_silhouettes(
             "new_box": [round(v, 3) for v in new_box],
             "tail_dir": tail_dir,
             "rel_pos": rel_pos,
+            "head": panel_chars[active_speaker_key].get("head_source", "fallback:no-occurrence") if effective_wants_tail else "",
         })
 
     out["items"] = non_text_items + updated_text_items
@@ -1559,6 +1620,75 @@ def encode_moss_layout_conditioning(
     return cond
 
 
+def _scout_face_blocker(scout_positive) -> str:
+    """Return why the scout must keep its early exit, or an empty string when it can track faces."""
+    try:
+        dialogue_meta = scout_positive[0][1][MOSS_SCOUT_CONTEXT_KEY].get("dialogue_meta") or ()
+        if not any(
+            isinstance(entry, dict)
+            and str(entry.get("speaker") or "").strip()
+            and entry.get("speaker_visible")
+            and str(entry.get("balloon") or "oval").strip().lower() != "narration"
+            and str(entry.get("tail") or "none").strip().lower() != "none"
+            for entry in dialogue_meta
+        ):
+            return "no visible speaker"
+        import folder_paths
+
+        # Same places ``soya_face_tracking._detect`` loads from; it never downloads.
+        roots = [os.path.join(folder_paths.models_dir, "ultralytics")]
+        if "ultralytics" in folder_paths.folder_names_and_paths:
+            roots += folder_paths.get_folder_paths("ultralytics")
+        if not any(os.path.isfile(os.path.join(root, "bbox", "face_yolov8n.pt")) for root in roots):
+            return "face_yolov8n.pt not installed"
+        if importlib.util.find_spec("ultralytics") is None:
+            return "ultralytics not installed"
+    except Exception as exc:
+        return f"check failed: {exc}"
+    return ""
+
+
+def _track_scout_faces(
+    x0: Optional[torch.Tensor],
+    latent_format: Any,
+    occ_weights: torch.Tensor,
+    occ_item_indices: Sequence[int],
+) -> Optional[dict[int, list[list[float]]]]:
+    """Map character item indices to faces detected in the Step-0 ``x0`` preview, or None on failure."""
+    t0 = time.perf_counter()
+    try:
+        from .soya_face_tracking import _detect
+        from .soya_moss_attention_routing import (
+            _build_latent_previewer,
+            _decode_x0_preview,
+            match_faces_to_attention_weights,
+        )
+
+        preview = _decode_x0_preview(x0, _build_latent_previewer(latent_format))
+        if preview is None:
+            log.info("[MOSS:SCOUT:FACE] fallback: no x0 preview")
+            return None
+        pw, ph = float(preview.width), float(preview.height)
+        boxes = [[box[0] / pw, box[1] / ph, box[2] / pw, box[3] / ph] for box in _detect(preview) or ()]
+        # Occurrence channels keep one character's panels apart; Step 0 is noisy, so only
+        # matches on the face itself count, not the weaker torso/head guesses.
+        matched = match_faces_to_attention_weights(occ_weights, boxes)
+        faces_by_item: dict[int, list[list[float]]] = {}
+        for occ_i, box, reason in matched:
+            if reason == "face":
+                faces_by_item.setdefault(int(occ_item_indices[occ_i]), []).append(box)
+        log.info(
+            "[MOSS:SCOUT:FACE] detected=%d matched=%s (%.1fms)",
+            len(boxes),
+            [f"item {occ_item_indices[occ_i]}({reason})" for occ_i, _, reason in matched],
+            (time.perf_counter() - t0) * 1000.0,
+        )
+        return faces_by_item
+    except Exception as exc:
+        log.warning("[MOSS:SCOUT:FACE] fallback after error: %s", exc)
+        return None
+
+
 def run_attention_scout(
     *,
     model,
@@ -1575,10 +1705,12 @@ def run_attention_scout(
 ) -> dict[str, Any]:
     """Run a single conditional-only early-exit Step-0 forward pass to probe silhouettes.
 
-    Skips uncond CFG (cfg=1.0), skips VAE decode, skips face tracking, keeps
+    Skips uncond CFG (cfg=1.0), skips VAE decode, keeps router face tracking off, keeps
     SnapRef/Spatial LoRA in Step-0 warmup, records per-occurrence character and
     standalone-object silhouettes, and bypasses DiT layers after
     ``SCOUT_STOP_LAYER`` while keeping ComfyUI's prefetch/malloc scopes balanced.
+    With a visible speaker and a local face detector it runs every layer instead, so
+    the Step-0 ``x0`` can show where the heads are.
     """
     if (scout_token_info is None and scout_object_token_info is None) or model is None:
         return {}
@@ -1635,8 +1767,19 @@ def run_attention_scout(
             num_layers = len(layers)
     except Exception:
         pass
-    for blk_idx in range(SCOUT_STOP_LAYER + 1, num_layers):
+    # Face tracking needs a real x0, which only the full depth predicts. The probes stay in
+    # ``SCOUT_PROBE_LAYERS``, so the silhouettes are the same either way.
+    face_blocker = _scout_face_blocker(scout_positive)
+    if face_blocker:
+        log.info("[MOSS:SCOUT:FACE] fallback: %s", face_blocker)
+    last_layer = SCOUT_STOP_LAYER if face_blocker else num_layers - 1
+    for blk_idx in range(last_layer + 1, num_layers):
         scout_model.set_model_patch_replace(_noop_block, "dit", "single_block", blk_idx)
+
+    x0_sink: dict[str, torch.Tensor] = {}
+
+    def _keep_x0(step, x0, x, total_steps):
+        x0_sink["x0"] = x0
 
     samples = latent_image["samples"]
     batch_inds = latent_image.get("batch_index")
@@ -1661,6 +1804,7 @@ def run_attention_scout(
             latent_image=samples,
             denoise=1.0,
             last_step=1,
+            callback=None if face_blocker else _keep_x0,
             disable_pbar=True,
             seed=int(seed),
         )
@@ -1676,7 +1820,7 @@ def run_attention_scout(
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     log.info(
         "[MOSS:SCOUT] 1-step early-exit (layers 0..%d/%d) finished in %.1fms: chars=%s occ_items=%s objs=%s weights=%s",
-        SCOUT_STOP_LAYER,
+        last_layer,
         num_layers - 1,
         elapsed_ms,
         char_names,
@@ -1684,6 +1828,11 @@ def run_attention_scout(
         obj_names,
         tuple(occ_weights.shape) if torch.is_tensor(occ_weights) else (tuple(weights.shape) if torch.is_tensor(weights) else None),
     )
+    if not face_blocker and torch.is_tensor(occ_weights):
+        latent_format = getattr(getattr(model, "model", None), "latent_format", None)
+        setattr(occ_weights, _SCOUT_FACES_ATTR, _track_scout_faces(
+            x0_sink.pop("x0", None), latent_format, occ_weights, occ_item_indices,
+        ))
     return {
         "weights_chw": weights,
         "char_names": char_names,
